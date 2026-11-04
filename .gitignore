@@ -1,0 +1,5 @@
+data/
+out/
+.godot/
+*.import
+__pycache__/
