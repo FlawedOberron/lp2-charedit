@@ -16,7 +16,7 @@ extracted game files in `~/Projects/lp2-assets`).
 
 ## Workflow
 
-1. **Mesh**: Import glTF / GLB / FBX (metres) or OBJ (OBJs under 5 units tall are taken as metres). Move / rotate /
+1. **Mesh**: Import a Blender file (see below), glTF / GLB / FBX (metres) or OBJ (OBJs under 5 units tall are taken as metres). Move / rotate /
    scale, *Fit stock height*, *Stand on floor*, *Mirror X*, *Apply transform*. Stock parts show for reference
    (per-part toggles, opacity, which stock hand pose).
 2. **Parts**: Select faces with the brush or *Joined* (click = connected island; Ctrl removes). Assign to
@@ -27,6 +27,10 @@ extracted game files in `~/Projects/lp2-assets`).
    Ctrl+click a joint), LMB add / Ctrl+LMB remove, modes add / subtract / blend.
 4. **Bones**: custom bones off any joint: *Add bone*, *Add chain* (N bones down, first one marked as a physics
    chain root), name, parent, head position, chain flag, radius.
+4b. **Pose** (Bones tab, for meshes not in the stock pose): Pose mode, click a joint and drag (turns around the view
+   direction) or type its turn; Arms down N degrees; mirror a joint or the whole -X side. Stock parts follow. Weight
+   (both tools use the posed skeleton), then *Bind to stock pose* moves the mesh into the stock pose by its weights.
+   Check: `./run.sh --test-pose MESH [PNG]`.
 5. **Character**: set id, name (43 bytes max), faction, description, colour letters; per part: default material,
    template lamps on/off, keep stock hands (body), back weapon offset (joint 100, yellow dot), specular power /
    strength overrides, texture slots BM_A-D / NM / MM, and a preview (lit, MM mask, specular only; MM channel and
@@ -43,6 +47,13 @@ Bottom bar: preview motions (play / scrub / speed). Editing tools return to the 
 - Faces with no part are not exported; parts with no faces keep the stock part.
 - Custom joint ids are handed out from 127 down per part, as the Blender exporter does.
 - No undo yet: save often (Ctrl+S).
+- Blender files (`tools/blend_import.py`, run inside Blender, Flatpak or on PATH): visible meshes in the rest pose, with modifiers
+  and shape keys applied. Bones map to LP2 joints by LP2's names, then Mixamo / Rigify / Unreal / CC / Bip01 / VRM names, then the
+  rig's shape for any core joint left (reported, worth checking). Fingers, toes, twists and spine extras merge into their joint, and
+  face bones into the head. Other weighted bones become custom bones under their nearest kept ancestor; unweighted ones go. The rig
+  is turned to face +Z and mirrored to LP2's left at -X. "Fit rig to LP2 pose" then moves the mesh with its bones so joints land on
+  the stock skeleton (height, limb lengths, A-pose to T-pose). A dialog reports what went where.
+- Blender check: `./run.sh --test-blend FILE.blend OUTDIR [PNG [view mode [motion]]]`. Rigs for it: `tools/test_blend_import.py`.
 - Checks: `./run.sh --test MESH OUTDIR` (headless-capable: import, fit, guess parts, weights, chain, save/open,
   export) and `./run.sh --shot MESH PNG [tab] [view] [motion]` (screenshot).
 

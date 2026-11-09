@@ -31,7 +31,12 @@ var motions: Array = []
 var bone_keys: Array = []  # skeleton bone index -> joint (int) or custom bone name
 var joint_bone := {}
 var global_rest: Array = []
+var blend_fit := true  # .blend import: bend the mesh into the LP2 pose
 var custom_bones: Array = []  # {name, parent (joint or name), head: Vector3, chain, radius}
+var pose := {}  # bone key -> Quaternion: the user's pose (Bones tab, Pose), each bone's turn on top of its rest
+var pose_mode := false  # the skeleton shows the pose and the meshes are taken as posed (bound to it)
+var pose_skin: Skin  # binds at the posed skeleton: the meshes render where they are
+var pose_drag := Vector2()
 var items: Array = []
 var cur_item := -1
 var cur_bone: Variant = 9
@@ -94,7 +99,7 @@ var dialogs := {}
 func _ready() -> void:
 	for s in SLOTS.slice(1):
 		parts_cfg[s] = {"mat": 0, "effects": "none", "spec_power": null, "spec_colour": null, "mm_channel": 0,
-			"flip_green": false, "textures": {}, "keep_stock_hands": true, "weapon_offset": [0.0, 0.0, 0.0], "preview_letter": "A"}
+			"flip_green": false, "textures": {}, "keep_stock_hands": true, "weapon_offset": [0.0, 0.0, 0.0], "preview_letter": "A", "lore": 0}
 	_load_data()
 	_build_scene()
 	_build_ui()
@@ -104,8 +109,12 @@ func _ready() -> void:
 	var args := OS.get_cmdline_user_args()
 	if args.size() >= 3 and args[0] == "--shot":
 		_shot(args[1], args[2], args.slice(3))
+	elif args.size() >= 2 and args[0] == "--test-pose":
+		_test_pose(args[1], args[2] if args.size() > 2 else "")
 	elif args.size() >= 3 and args[0] == "--test":
 		_self_test(args[1], args[2])
+	elif args.size() >= 3 and args[0] == "--test-blend":
+		_test_blend(args[1], args[2], args.slice(3))
 	elif args.size() >= 1 and args[0].ends_with(".lp2char"):
 		_open_project(args[0])
 	elif args.size() >= 1:
@@ -362,8 +371,11 @@ func _rebuild_skeleton() -> void:
 		n.skin = skin
 	for it in items:
 		dirty[it] = true
+	_update_pose_skin()
 	if motion_idx >= 0:
 		_apply_frame()
+	elif pose_mode:
+		_apply_user_pose()
 
 
 func _bone_world(i: int) -> Vector3:
@@ -449,7 +461,7 @@ func _build_item(it) -> void:
 		it.node = MeshInstance3D.new()
 		skel.add_child(it.node)
 		it.node.skeleton = NodePath("..")
-	it.node.skin = skin
+	it.node.skin = _item_skin()
 	it.node.visible = it.visible
 	var wp: PackedVector3Array = it.world_pos()
 	var wn: PackedVector3Array = it.world_nrm()
@@ -577,6 +589,8 @@ func _apply_frame() -> void:
 func _rest_pose() -> void:
 	playing = false
 	skel.reset_bone_poses()
+	if pose_mode:
+		_apply_user_pose()
 	world.position.y = -floor_y * 0.01
 	if ui.has("play"):
 		ui.play.text = "Play"
@@ -895,7 +909,9 @@ func _on_tab(i: int) -> void:
 
 func _ui_mesh(v: VBoxContainer) -> void:
 	_row(v, "", [_btn("Import mesh…", func(): _file_dialog("import", FileDialog.FILE_MODE_OPEN_FILE,
-		["*.glb, *.gltf, *.fbx, *.obj ; Meshes"], _import), "glTF / GLB / FBX (metres) or OBJ")])
+		["*.blend, *.glb, *.gltf, *.fbx, *.obj ; Meshes"], _import), "Blender file (rig mapped to the LP2 skeleton), glTF / GLB / FBX (metres) or OBJ"),
+		_check("Fit rig to LP2 pose", blend_fit, func(val): blend_fit = val,
+			"Blender files: move the mesh with its rig so its joints land on LP2's (height, limb lengths, A-pose to T-pose). Off keeps the mesh's shape, but motions may distort it")])
 	ui.items = ItemList.new()
 	ui.items.custom_minimum_size.y = 110
 	ui.items.item_selected.connect(func(i):
@@ -1082,6 +1098,9 @@ func _delete_item() -> void:
 
 
 func _import(path: String) -> void:
+	if path.get_extension().to_lower() == "blend":
+		_import_blend(path)
+		return
 	var got := Importer.load_file(path)
 	if got.is_empty():
 		_status("Nothing imported from %s (glb, gltf, fbx or obj with triangles)" % path)
@@ -1096,6 +1115,75 @@ func _import(path: String) -> void:
 	for it in got:
 		n += it.tri_count()
 	_status("Imported %d mesh(es), %d triangles from %s. Next: fit it (Mesh), cut it into parts (Parts)." % [got.size(), n, path.get_file()])
+
+
+# A .blend needs Blender to read it: tools/blend_import.py runs inside it and writes meshes, weights and custom bones as JSON.
+func _blender_command(paths: Array) -> Array:
+	var out := []
+	if OS.execute("sh", ["-c", "command -v blender"], out) == 0 and "".join(out).strip_edges() != "":
+		return ["".join(out).strip_edges(), []]
+	if OS.execute("flatpak", ["info", "org.blender.Blender"], out) == 0:
+		var args := ["run"]
+		for p in paths:  # the sandbox can't see the file, this app or the output otherwise
+			args.append("--filesystem=" + p)
+		args.append("org.blender.Blender")
+		return ["flatpak", args]
+	return []
+
+
+func _import_blend(path: String) -> bool:
+	path = ProjectSettings.globalize_path(path)
+	var tmp := OS.get_user_data_dir().path_join("blend_import.json")
+	var script := ProjectSettings.globalize_path("res://tools/blend_import.py")
+	var skeleton := ProjectSettings.globalize_path("res://data/skeleton.json")
+	var tools := OS.get_environment("HOME").path_join("Projects/lp2-tools")
+	var cmd := _blender_command([path.get_base_dir(), script.get_base_dir().get_base_dir(), tmp.get_base_dir(), tools])
+	if cmd.is_empty():
+		_message("Blender needed", "Reading a .blend takes Blender: install it, or export glTF from it and import that.")
+		return false
+	_status("Reading %s in Blender..." % path.get_file())
+	await get_tree().process_frame
+	await get_tree().process_frame
+	DirAccess.remove_absolute(tmp)
+	var args: Array = cmd[1] + ["-b", path, "--python", script, "--", tmp, skeleton, tools]
+	if not blend_fit:
+		args.append("--no-fit")
+	var out := []
+	var code := OS.execute(cmd[0], PackedStringArray(args), out, true)
+	var d = _load_json(tmp)
+	if code != 0 or not (d is Dictionary) or d.get("format") != "lp2blend":
+		var lines := "\n".join("".join(out).split("\n").slice(-12))
+		_message("Blender import failed", lines)
+		_status("Nothing imported from %s" % path.get_file())
+		return false
+	var names := {}
+	for b in custom_bones:
+		names[b["name"]] = true
+	var added := 0
+	for b in d["bones"]:
+		if names.has(b["name"]):  # a second file on the same rig shares its bones
+			continue
+		var p = b["parent"]
+		custom_bones.append({"name": b["name"], "parent": p if p is String else int(p), "head": _v3(b["head"]),
+			"chain": b["chain"], "radius": b.get("radius", 0.0)})
+		added += 1
+	var n := 0
+	var first := items.size()
+	for md in d["meshes"]:
+		var it := MeshItem.new()
+		it.from_dict(md)
+		items.append(it)
+		dirty[it] = true
+		n += it.tri_count()
+	cur_item = first
+	_rebuild_skeleton()
+	_refresh_all_ui()
+	var report := "\n\n".join(PackedStringArray(d["report"]))
+	print(report)
+	if DisplayServer.get_name() != "headless":
+		_message("Imported " + path.get_file(), report)
+	_status("Imported %d mesh(es), %d triangles, %d custom bones from %s. Next: check the parts (Parts) and weights (Weights)." % [d["meshes"].size(), n, added, path.get_file()])
+	return true
 
 
 # -- Parts tab
@@ -1380,18 +1468,19 @@ func _segments_for(part: int) -> Array:
 		if part_joints.has(int(root)):
 			allowed[b["name"]] = true
 	var out := []
+	var g := _pose_globals() if pose_mode else global_rest  # the posed skeleton while posing
 	for i in skel.get_bone_count():
 		var key = bone_keys[i]
 		if not allowed.has(key):
 			continue
-		var a: Vector3 = global_rest[i].origin
+		var a: Vector3 = g[i].origin
 		var kids := []
 		for c in skel.get_bone_count():
 			if skel.get_bone_parent(c) == i and not (bone_keys[c] in NO_AUTO):
-				kids.append(global_rest[c].origin)
+				kids.append(g[c].origin)
 		if kids.is_empty():
 			var p := skel.get_bone_parent(i)
-			var dir: Vector3 = (a - global_rest[p].origin) * 0.5 if p >= 0 else Vector3()
+			var dir: Vector3 = (a - g[p].origin) * 0.5 if p >= 0 else Vector3()
 			kids.append(a + dir)
 		for b in kids:
 			out.append([key, a, b])
@@ -1425,6 +1514,9 @@ func _normalise(w: Dictionary) -> void:
 
 func _auto_weights(from_stock: bool) -> void:
 	_rest_pose()
+	var keep := [grid, grid_pos]
+	if from_stock and pose_mode and not pose.is_empty():
+		_posed_grid()  # nearest stock vertex as the stock parts stand in the pose
 	var segs := {}
 	var done := [0, 0]
 	_for_items(func(it):
@@ -1456,6 +1548,8 @@ func _auto_weights(from_stock: bool) -> void:
 			_normalise(w)
 			it.weights[i] = w
 			done[0] += 1)
+	grid = keep[0]
+	grid_pos = keep[1]
 	_status("Weighted %d vertices%s." % [done[0], (" (%d faces skipped: no part yet)" % done[1]) if done[1] else ""])
 
 
@@ -1553,6 +1647,18 @@ func _ui_bones(v: VBoxContainer) -> void:
 	_row(v, "", [ui.b_chain])
 	_row(v, "Radius", [ui.b_radius])
 	ui.b_info = _note(v, "")
+	_head(v, "Pose (fit the skeleton to the mesh)")
+	_note(v, "For a mesh that isn't in the stock pose (A-pose, bent arms or knees): turn Pose on, click a joint and drag to turn it around the view direction, or type its turn. The stock parts follow: line them up with your mesh. Then weight it (Weights tab: both tools use the posed skeleton) and Bind to stock pose, which moves the mesh into the game's pose by its weights.")
+	ui.pose_on = _check("Pose mode", false, _set_pose_mode, "The skeleton shows your pose; the meshes stay where they are (taken as posed)")
+	_row(v, "", [ui.pose_on])
+	ui.pose_rot = _xyz(v, "Turn (deg)", _set_pose_turn, 1.0)
+	_note(v, "Turn: the selected joint's rotation about the world X / Y / Z axes (Euler, Y-X-Z order), children follow.")
+	_row(v, "", [_btn("Reset joint", func(): _pose_reset(false)), _btn("Reset all", func(): _pose_reset(true))])
+	_row(v, "", [_btn("Mirror joint", func(): _pose_mirror(false), "The other side's joint (l_ / r_) gets this one's turn, mirrored"),
+		_btn("Mirror -X side to +X", func(): _pose_mirror(true), "Every l_ joint's turn copied to its r_ joint, mirrored")])
+	ui.pose_arms = _spin(-90, 90, 1, 45, func(_v): pass)
+	_row(v, "Arms down", [ui.pose_arms, _btn("Set", _pose_arms_down, "Both upper arms turned down by this many degrees (A-pose meshes: about 35-50)")])
+	_row(v, "", [_btn("Bind to stock pose", _pose_bind, "Moves the weighted mesh from your pose into the stock pose by its weights, then clears the pose")])
 
 
 func _add_bones(n: int, chain: bool) -> void:
@@ -1693,6 +1799,12 @@ func _refresh_bone_ui() -> void:
 			for k in 3:
 				ui.b_head[k].value = snappedf(global_rest[i].origin[k], 0.01)
 		ui.b_info.text = "Game joint: fixed. Select it and Add bone / Add chain to hang custom bones off it."
+	if ui.has("pose_rot"):
+		var e := _pose_turn(cur_bone).get_euler()
+		for k in 3:
+			ui.pose_rot[k].value = snappedf(rad_to_deg(e[k]), 0.1)
+			ui.pose_rot[k].editable = pose_mode
+		ui.pose_on.button_pressed = pose_mode
 	updating = false
 	if ui.has("bone_list"):
 		for i in ui.bone_list.item_count:
@@ -1741,6 +1853,8 @@ func _ui_character(v: VBoxContainer) -> void:
 	_row(v, "Default mat", [ui.p_mat])
 	ui.p_fx = _check("Keep template lamps / effects", false, func(val): parts_cfg[cur_part]["effects"] = "template" if val else "none")
 	_row(v, "", [ui.p_fx])
+	ui.p_lore = _option(["Not lore (0)", "Lore-adjacent (1)", "Lore-accurate (2)"], func(i): parts_cfg[cur_part]["lore"] = i)
+	_row(v, "Lore", [ui.p_lore])
 	ui.p_hands = _check("Keep stock hands for poses not authored", true, func(val): parts_cfg["body"]["keep_stock_hands"] = val)
 	_row(v, "", [ui.p_hands])
 	ui.p_wo_row = VBoxContainer.new()
@@ -1850,6 +1964,7 @@ func _refresh_part_ui() -> void:
 	ui.p_mat.max_value = nm - 1
 	ui.p_mat.value = c["mat"]
 	ui.p_fx.button_pressed = c["effects"] == "template"
+	ui.p_lore.selected = int(c.get("lore", 0))
 	ui.p_hands.visible = cur_part == "body"
 	ui.p_hands.button_pressed = parts_cfg["body"]["keep_stock_hands"]
 	ui.p_wo_row.visible = cur_part == "back"
@@ -2035,6 +2150,12 @@ func _tool_at(p: Vector2, first: bool, ctrl: bool) -> void:
 		if first:
 			_rest_pose()
 		_brush_paint(p, ctrl)
+	elif tab == 3 and pose_mode:
+		if first:
+			_pick_joint(p)
+			pose_drag = p
+		else:
+			_pose_drag_to(p)
 	elif tab == 3 and first:
 		_pick_joint(p)
 
@@ -2101,6 +2222,8 @@ func _new_project() -> void:
 			it.node.queue_free()
 	items.clear()
 	custom_bones.clear()
+	pose.clear()
+	pose_mode = false
 	cur_item = -1
 	cur_bone = 9
 	project_path = ""
@@ -2137,8 +2260,12 @@ func _save_project(path: String) -> void:
 	var m := []
 	for it in items:
 		m.append(it.to_dict())
+	var po := []
+	for k in pose:
+		var q: Quaternion = pose[k]
+		po.append([k, q.x, q.y, q.z, q.w])
 	var d := {"format": "lp2char", "version": 1, "meta": meta, "parts": parts_cfg, "bones": _bones_out(), "meshes": m,
-		"export_dir": export_dir}
+		"export_dir": export_dir, "pose": po, "pose_mode": pose_mode}
 	var f := FileAccess.open(path, FileAccess.WRITE)
 	if f == null:
 		_status("Can't write %s" % path)
@@ -2173,6 +2300,9 @@ func _open_project(path: String) -> void:
 		it.from_dict(md)
 		items.append(it)
 	export_dir = d.get("export_dir", "")
+	for e in d.get("pose", []):
+		pose[e[0] if e[0] is String else int(e[0])] = Quaternion(e[1], e[2], e[3], e[4]).normalized()
+	pose_mode = d.get("pose_mode", false)
 	cur_item = 0 if items.size() else -1
 	_rebuild_skeleton()
 	_refresh_all_ui()
@@ -2235,6 +2365,38 @@ func _self_test(mesh: String, outdir: String) -> void:
 	get_tree().quit()
 
 
+func _test_blend(mesh: String, outdir: String, opts: Array) -> void:
+	# .blend through the whole path, keeping the import's own parts and weights: --test-blend FILE OUTDIR [PNG [view mode [motion]]]
+	blend_fit = not opts.has("--no-fit")
+	if not await _import_blend(mesh):
+		print("blend import failed")
+		get_tree().quit(1)
+		return
+	_update_info()
+	print(ui.info.text)
+	meta["id"] = "blendtest"
+	meta["name"] = "Blend Test"
+	_save_project(OS.get_user_data_dir().path_join("blendtest.lp2char"))
+	_open_project(OS.get_user_data_dir().path_join("blendtest.lp2char"))
+	print("custom bones after reopening: %d" % custom_bones.size())
+	if opts.size() > 0 and opts[0].ends_with(".png"):
+		if opts.size() > 1:
+			view_mode = int(opts[1])
+			ui.view.select(view_mode)
+			_mark_all()
+		if opts.size() > 2:
+			motion_idx = int(opts[2])
+			frame = 8
+			_apply_frame()
+		for i in 20:
+			await get_tree().process_frame
+		get_viewport().get_texture().get_image().save_png(opts[0])
+	for it in items:
+		_build_item(it)
+	print(_export(outdir))
+	get_tree().quit()
+
+
 func _shot(mesh: String, png: String, opts: Array) -> void:
 	# screenshot for checking the UI: --shot MESH PNG [tab] [view mode] [motion frame]
 	_import(mesh)
@@ -2255,4 +2417,351 @@ func _shot(mesh: String, png: String, opts: Array) -> void:
 	for i in 20:
 		await get_tree().process_frame
 	get_viewport().get_texture().get_image().save_png(png)
+	get_tree().quit()
+
+
+# ---------------------------------------------------------------- pose (fit the skeleton to a mesh, then bind)
+
+func _pose_globals() -> Array:
+	# skeleton-space transforms of every bone in the user's pose
+	var out := []
+	for i in skel.get_bone_count():
+		var l := skel.get_bone_rest(i)
+		var q = pose.get(bone_keys[i])
+		if q != null:
+			l.basis = Basis(l.basis.get_rotation_quaternion() * q)
+		var p := skel.get_bone_parent(i)
+		out.append(out[p] * l if p >= 0 else l)
+	return out
+
+
+func _item_skin() -> Skin:
+	return pose_skin if pose_mode and pose_skin != null else skin
+
+
+func _update_pose_skin() -> void:
+	if skel.get_bone_count() == 0:
+		return
+	var g := _pose_globals()
+	pose_skin = Skin.new()
+	for i in skel.get_bone_count():
+		pose_skin.add_named_bind(skel.get_bone_name(i), g[i].affine_inverse())
+	for it in items:
+		if it.node:
+			it.node.skin = _item_skin()
+
+
+func _apply_user_pose() -> void:
+	skel.reset_bone_poses()
+	for i in skel.get_bone_count():
+		var q = pose.get(bone_keys[i])
+		if q != null:
+			skel.set_bone_pose_rotation(i, skel.get_bone_rest(i).basis.get_rotation_quaternion() * q)
+
+
+func _pose_frame(i: int, g: Array) -> Quaternion:
+	# the bone's world rotation with no turn of its own (its parent posed)
+	var p := skel.get_bone_parent(i)
+	var r := skel.get_bone_rest(i).basis.get_rotation_quaternion()
+	return (g[p].basis.get_rotation_quaternion() * r) if p >= 0 else r
+
+
+func _pose_turn(key) -> Quaternion:
+	# a bone's turn as a world-axis rotation
+	var i := _bone_index(key)
+	var q = pose.get(key)
+	if i < 0 or q == null:
+		return Quaternion()
+	var f := _pose_frame(i, _pose_globals())
+	return f * q * f.inverse()
+
+
+func _set_turn(key, d: Quaternion) -> void:
+	var i := _bone_index(key)
+	if i < 0:
+		return
+	var f := _pose_frame(i, _pose_globals())
+	var q := (f.inverse() * d * f).normalized()
+	if q.is_equal_approx(Quaternion()):
+		pose.erase(key)
+	else:
+		pose[key] = q
+
+
+func _pose_changed() -> void:
+	_update_pose_skin()
+	if not playing:
+		_apply_user_pose()
+	_refresh_bone_ui()
+
+
+func _set_pose_mode(on: bool) -> void:
+	if updating:
+		return
+	pose_mode = on
+	_rest_pose()
+	_update_pose_skin()
+	_mark_all()
+	_refresh_bone_ui()
+	_status("Pose mode on: click a joint and drag to turn it." if on else "Pose mode off: the skeleton is back at rest (the pose is kept).")
+
+
+func _set_pose_turn(k: int, val: float) -> void:
+	if updating or not pose_mode:
+		return
+	var e := Vector3()
+	for a in 3:
+		e[a] = deg_to_rad(ui.pose_rot[a].value)
+	e[k] = deg_to_rad(val)
+	_set_turn(cur_bone, Quaternion.from_euler(e))
+	_pose_changed()
+
+
+func _pose_drag_to(p: Vector2) -> void:
+	var i := _bone_index(cur_bone)
+	var c = _on_screen(_bone_world(i)) if i >= 0 else null
+	if c == null:
+		return
+	var a: Vector2 = pose_drag - c
+	var b: Vector2 = p - c
+	pose_drag = p
+	if a.length() < 4.0 or b.length() < 4.0:
+		return
+	var ang := atan2(a.cross(b), a.dot(b))  # screen y is down: + is clockwise on screen
+	var fwd := -cam.global_transform.basis.z  # clockwise as seen = + about the view direction
+	_set_turn(cur_bone, Quaternion(fwd.normalized(), ang) * _pose_turn(cur_bone))
+	_pose_changed()
+
+
+func _pose_reset(all: bool) -> void:
+	if all:
+		pose.clear()
+	else:
+		pose.erase(cur_bone)
+	_pose_changed()
+	_status("Pose cleared." if all else "Joint reset.")
+
+
+func _other_side(key) -> Variant:
+	if key is String:
+		return null
+	var n: String = skel.get_bone_name(_bone_index(key))
+	var o := ""
+	if n.begins_with("l_"):
+		o = "r_" + n.substr(2)
+	elif n.begins_with("r_"):
+		o = "l_" + n.substr(2)
+	else:
+		return null
+	var oi := skel.find_bone(o)
+	return bone_keys[oi] if oi >= 0 else null
+
+
+func _mirror_turn(d: Quaternion) -> Quaternion:
+	return Quaternion(d.x, -d.y, -d.z, d.w)  # reflected across the X = 0 plane
+
+
+func _pose_mirror(all: bool) -> void:
+	if not pose_mode:
+		_status("Turn Pose mode on first.")
+		return
+	var done := 0
+	for i in skel.get_bone_count():  # parents first: each side's frame comes from its posed parent
+		var key = bone_keys[i]
+		var o = _other_side(key)
+		if o == null or (not all and not _same(key, cur_bone)):
+			continue
+		if all and not skel.get_bone_name(i).begins_with("l_"):
+			continue
+		_set_turn(o, _mirror_turn(_pose_turn(key)))
+		done += 1
+	_pose_changed()
+	_status("Mirrored %d joint(s)." % done if done else "No other-side joint for %s." % _bone_label(cur_bone))
+
+
+func _pose_arms_down() -> void:
+	if not pose_mode:
+		_set_pose_mode(true)
+	var a := deg_to_rad(ui.pose_arms.value)
+	# l_ is the -X side: turning its arm down is + about Z
+	for side in [["l_upperarm", a], ["r_upperarm", -a]]:
+		var i := skel.find_bone(side[0])
+		if i >= 0:
+			_set_turn(bone_keys[i], Quaternion(Vector3(0, 0, 1), side[1]))
+	_pose_changed()
+	_status("Upper arms turned down %d degrees." % int(ui.pose_arms.value))
+
+
+func _posed_grid() -> void:
+	# grid / grid_pos with the stock vertices where the pose puts them (restored by the caller)
+	var g := _pose_globals()
+	var m := []
+	for i in skel.get_bone_count():
+		m.append(g[i] * global_rest[i].affine_inverse())
+	var ng := {}
+	var np := {}
+	for s in SLOTS.slice(1):
+		if not stock.has(s):
+			continue
+		var P: Array = stock[s]["positions"]
+		var W: Array = stock[s]["weights"]
+		for i in P.size():
+			var v := _v3(P[i])
+			var out := Vector3()
+			var tot := 0.0
+			for e in W[i]:
+				var bi: int = joint_bone.get(int(e[0]), -1)
+				if bi >= 0:
+					out += (m[bi] * v) * float(e[1])
+					tot += float(e[1])
+			v = out / tot if tot > 0.0 else v
+			var e2: int = SLOTS.find(s) * 100000 + i
+			var c := Vector3i((v / CELL).floor())
+			if not ng.has(c):
+				ng[c] = []
+			ng[c].append(e2)
+			np[e2] = v
+	grid = ng
+	grid_pos = np
+
+
+func _pose_bind() -> void:
+	if pose.is_empty():
+		_status("No pose to bind: the mesh is already taken as the stock pose.")
+		return
+	var g := _pose_globals()
+	var m := []
+	for i in skel.get_bone_count():
+		m.append(g[i] * global_rest[i].affine_inverse())  # rest -> posed, per bone
+	var unweighted := 0
+	var moved := 0
+	for it in items:
+		var wp: PackedVector3Array = it.world_pos()
+		var wn: PackedVector3Array = it.world_nrm()
+		var inv: Transform3D = it.xform.affine_inverse()
+		var nb: Basis = it.xform.basis.transposed()
+		for i in wp.size():
+			var w: Dictionary = it.weights[i]
+			var blend := Transform3D(Basis(Vector3.ZERO, Vector3.ZERO, Vector3.ZERO), Vector3.ZERO)
+			var tot := 0.0
+			for k in w:
+				var bi := _bone_index(k)
+				if bi < 0:
+					continue
+				var x: Transform3D = m[bi]
+				var f: float = w[k]
+				blend.basis.x += x.basis.x * f
+				blend.basis.y += x.basis.y * f
+				blend.basis.z += x.basis.z * f
+				blend.origin += x.origin * f
+				tot += f
+			if tot <= 0.0:
+				unweighted += 1
+				continue
+			blend.basis.x /= tot
+			blend.basis.y /= tot
+			blend.basis.z /= tot
+			blend.origin /= tot
+			if abs(blend.basis.determinant()) < 1e-4:
+				unweighted += 1
+				continue
+			# posed = blend * rest, so rest = blend^-1 * posed; normals by blend's transpose (inverse-transpose of blend^-1)
+			it.pos[i] = inv * (blend.affine_inverse() * wp[i])
+			if i < wn.size():
+				it.nrm[i] = (nb * (blend.basis.transposed() * wn[i])).normalized()
+			moved += 1
+		it.invalidate()
+		dirty[it] = true
+	pose.clear()
+	pose_mode = false
+	_rest_pose()
+	_update_pose_skin()
+	_refresh_bone_ui()
+	_status("Bound to the stock pose: %d vertices moved%s." % [moved, (", %d unweighted left where they were" % unweighted) if unweighted else ""])
+
+
+func _test_pose(mesh: String, png := "") -> void:
+	# --test-pose MESH: weight the mesh at rest, bend it into a pose by those weights (an "A-pose mesh" with known
+	# answers), then (1) bind with the same weights: exact; (2) re-weight from the posed stock + bind: close
+	_import(mesh)
+	_fit_height()
+	_stand()
+	_guess_parts()
+	_auto_weights(true)
+	var it = items[0]
+	var rest: PackedVector3Array = it.world_pos().duplicate()
+	var w0: Array = it.weights.duplicate(true)
+	pose_mode = true
+	ui.pose_arms.value = 40
+	_pose_arms_down()
+	_set_turn(joint_bone.keys()[joint_bone.values().find(skel.find_bone("l_forearm"))], Quaternion(Vector3(0, 1, 0), 0.6))
+	_set_turn(13, Quaternion(Vector3(0, 0, 1), 0.7) * _pose_turn(13))
+	var g := _pose_globals()
+	var inv: Transform3D = it.xform.affine_inverse()
+	var moved_most := 0.0
+	for i in rest.size():
+		var v := Vector3()
+		var tot := 0.0
+		for k in it.weights[i]:
+			var bi := _bone_index(k)
+			v += (g[bi] * global_rest[bi].affine_inverse() * rest[i]) * it.weights[i][k]
+			tot += it.weights[i][k]
+		v = v / tot if tot > 0 else rest[i]
+		moved_most = max(moved_most, v.distance_to(rest[i]))
+		it.pos[i] = inv * v
+	it.invalidate()
+	var posed: PackedVector3Array = it.world_pos().duplicate()
+	var keep_pose := pose.duplicate()
+	print("pose: %d joints turned, mesh bent up to %.1f cm" % [pose.size(), moved_most])
+	if png != "":  # the bent mesh in pose mode: it should sit on the posed stock parts and skeleton
+		find_children("*", "TabContainer", true, false)[0].current_tab = 3
+		_rest_pose()
+		_update_pose_skin()
+		_mark_all()
+		_refresh_bone_ui()
+		for f in 20:
+			await get_tree().process_frame
+		get_viewport().get_texture().get_image().save_png(png)
+		get_tree().quit()
+		return
+	_pose_bind()
+	var err := 0.0
+	for i in rest.size():
+		err = max(err, it.world_pos()[i].distance_to(rest[i]))
+	print("bind with the same weights: worst error %.4f cm (%s)" % [err, "PASS" if err < 0.05 else "FAIL"])
+	# again from the posed mesh, weighted from the posed stock this time
+	for i in rest.size():
+		it.pos[i] = inv * posed[i]
+		it.weights[i] = {}
+	it.invalidate()
+	pose = keep_pose
+	pose_mode = true
+	_update_pose_skin()
+	_auto_weights(true)
+	var same := 0
+	for i in rest.size():
+		var a: Dictionary = it.weights[i]
+		var b: Dictionary = w0[i]
+		var top_a = a.keys()[0] if a.size() else null
+		var best := 0.0
+		for k in a:
+			if a[k] > best:
+				best = a[k]
+				top_a = k
+		var top_b = null
+		best = 0.0
+		for k in b:
+			if b[k] > best:
+				best = b[k]
+				top_b = k
+		same += 1 if _same(top_a, top_b) else 0
+	_pose_bind()
+	var mean := 0.0
+	err = 0.0
+	for i in rest.size():
+		var d: float = it.world_pos()[i].distance_to(rest[i])
+		mean += d
+		err = max(err, d)
+	mean /= rest.size()
+	print("copy weights from the posed stock: %.1f%% same main bone; bind mean error %.2f cm, worst %.1f cm (%s)" % [100.0 * same / rest.size(), mean, err, "PASS" if mean < 1.0 else "FAIL"])
 	get_tree().quit()
