@@ -366,6 +366,8 @@ def export(proj, outdir):
         part = dict(file=fname, template=os.path.basename(tpath), custom_joints={c["name"]: c["joint"] for c in customs})
         if str(pc.get("effects", "none")) != "template":
             part["effects"] = "none"
+        if int(pc.get("lore", 0)) > 0:
+            part["lore"] = min(int(pc["lore"]), 2)
         if chains:
             cname = f"{slot}.rChain"
             with open(os.path.join(setdir, cname), "wb") as f:

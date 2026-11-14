@@ -4,8 +4,11 @@ Imports a mesh as a Lost Planet 2 (Recolonised) custom character part set withou
 skeleton, cut it into the four part slots, weight it, add cloth / chain bones, set textures and specular, preview it
 on stock motions, and export `LPC_<id>/` (lpc.json, .rModel, .rChain, .rTexture) for the dll's `Parts\` folder.
 
-Godot 4.7 app (`./run.sh [mesh or .lp2char]`) plus Python tools (need `~/Projects/lp2-tools` and, for bake, the
-extracted game files in `~/Projects/lp2-assets`).
+Godot 4.7 app (`./run.sh [mesh or .lp2char]`) plus Python tools (need [lp2-tools](https://github.com/FlawedOberron/lp2-tools)
+cloned to `~/Projects/lp2-tools` and, for bake, the extracted game files in `~/Projects/lp2-assets`). Loading the
+exported parts in game needs the [xlive-steamworks-lp2](https://github.com/FlawedOberron/xlive-steamworks-lp2) dll.
+
+**Status:** early. Exported part sets haven't been tested in game yet; the Blender import is tested on generated rigs only.
 
 ## Setup
 
@@ -62,3 +65,7 @@ Bottom bar: preview motions (play / scrub / speed). Editing tools return to the 
 JSON: `meta`, `parts` (per slot settings), `bones` (custom: name, parent joint or name, head cm, chain, radius),
 `meshes` (vertices as imported + transform, per triangle part / group / material, per vertex weights).
 `tools/export.py` takes a flattened version (transform applied, part names), written to the app's user folder.
+
+## License
+
+MIT (see LICENSE).
