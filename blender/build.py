@@ -34,6 +34,7 @@ def main():
         for m in LP2_TOOLS_MODULES:
             shutil.copy(os.path.join(TOOLS, m + ".py"), lib)
         shutil.copy(os.path.join(REPO, "LICENSE"), dst)
+        shutil.copy(os.path.join(HERE, "README.md"), dst)
         with zipfile.ZipFile(zpath, "w", zipfile.ZIP_DEFLATED) as z:
             for root, _, files in os.walk(dst):
                 for f in sorted(files):
