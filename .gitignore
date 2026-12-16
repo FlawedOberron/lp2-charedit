@@ -3,3 +3,5 @@ out/
 .godot/
 *.import
 __pycache__/
+blender/dist/
+blender/lp2_character/lib/

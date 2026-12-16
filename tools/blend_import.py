@@ -532,13 +532,18 @@ def run(out_path, skeleton_path, tools, fit_on):
         if turn:
             log(lines, "The rig faces away from LP2's forward: turned 180 degrees.")
     sx, sz = (-1.0 if turn else 1.0), (-1.0 if turn else 1.0)
+    # Blender is right-handed (a character's left is +X), LP2 left-handed (left is -X): mirror, unless the rig's left /
+    # right bones say the model is already in LP2's handedness (left on -X), e.g. a file made from raw game data
+    mirror = True
     if bones:
         lx = [bones[rig.main[j]]["head"][0] * sx for j in (13, 15, 2, 4) if j in rig.main]
         rx = [bones[rig.main[j]]["head"][0] * sx for j in (17, 19, 5, 7) if j in rig.main]
-        if lx and rx and np.mean(lx) > np.mean(rx):
-            mirror = True
-            sx = -sx
-            log(lines, "Mirrored in X: LP2's left is -X (left-handed space), so text and asymmetry read correctly in game.")
+        if lx and rx and np.mean(lx) < np.mean(rx):
+            mirror = False
+            log(lines, "Not mirrored: the rig's left is already at -X (LP2's left-handed space).")
+    if mirror:
+        sx = -sx
+        log(lines, "Mirrored in X: LP2's left is -X (left-handed space), so the character's left stays its left in game.")
     flip = np.array((sx, 1.0, sz))
     for b in bones.values():
         b["head"] = b["head"] * flip

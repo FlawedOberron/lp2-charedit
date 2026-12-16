@@ -12,12 +12,17 @@ const SLOTS := ["", "body", "head", "back", "legs"]
 const PART_NAMES := ["(none)", "Body", "Head", "Back", "Legs"]
 const PART_COLOURS := [Color(0.5, 0.5, 0.5), Color(0.85, 0.35, 0.3), Color(0.35, 0.65, 0.95), Color(0.95, 0.8, 0.3), Color(0.4, 0.8, 0.4)]
 const SEL_COLOUR := Color(1.0, 0.55, 0.0)
-const HAND_POSES := [["Grip, -X hand", 200], ["Grip, +X hand", 201], ["Open, -X hand", 202], ["Open, +X hand", 203],
-	["Fist, +X hand", 204], ["Peace, +X hand", 205], ["Point, +X hand", 206], ["Thumb, +X hand", 207]]
+# LP2 is left-handed: characters face +Z and -X is their left (lp2-tools/lp2bones.py)
+const HAND_POSES := [["Grip, left (-X) hand", 200], ["Grip, right (+X) hand", 201], ["Open, left (-X) hand", 202],
+	["Open, right (+X) hand", 203], ["Fist, right (+X) hand", 204], ["Peace, right (+X) hand", 205],
+	["Point, right (+X) hand", 206], ["Thumb, right (+X) hand", 207]]
 const STOCK_HAND_SHOW := [["Grip", 200, 201], ["Open", 202, 203], ["Fist", 200, 204], ["Peace", 200, 205],
 	["Point", 200, 206], ["Thumb", 200, 207], ["Hidden", -1, -1]]
 const TEX_ROLES := ["BM_A", "BM_B", "BM_C", "BM_D", "NM", "MM"]
 const FACTIONS := ["ALL", "RND", "FJ", "SPE", "NEV", "FF"]
+const TEMPLATES := [["2900", "Femmes Fatales (2900)"], ["2100", "Snow Pirate Elites (2100)"], ["2000", "Fight Junkies (2000)"],
+	["2200", "NEVEC (2200)"], ["2600", "Rounders (2600)"], ["2300", "Fight Junkies (2300)"], ["2400", "NEVEC (2400)"],
+	["2500", "Snow Pirate Elites (2500)"], ["2700", "Rounders (2700)"], ["2800", "Fight Junkies (2800)"]]
 const FACTION_NAMES := ["All factions", "Rounders", "Fight Junkies", "Snow Pirate Elites", "NEVEC", "Femmes Fatales"]
 const NAME_MAX_BYTES := 43
 const NO_AUTO := [0, 100, 101]  # joints auto weights leave alone (root, weapon mounts)
@@ -34,13 +39,16 @@ var global_rest: Array = []
 var blend_fit := true  # .blend import: bend the mesh into the LP2 pose
 var custom_bones: Array = []  # {name, parent (joint or name), head: Vector3, chain, radius}
 var pose := {}  # bone key -> Quaternion: the user's pose (Bones tab, Pose), each bone's turn on top of its rest
+var pose_move := {}  # bone key -> Vector3: the joint slid off its rest place (cm, in its parent's frame), children follow
+var whole_model := true  # Mesh tab: transforms act on every mesh at once
+var template := "2900"  # the stock series the set is built on (export template, reference parts, hands)
 var pose_mode := false  # the skeleton shows the pose and the meshes are taken as posed (bound to it)
 var pose_skin: Skin  # binds at the posed skeleton: the meshes render where they are
 var pose_drag := Vector2()
 var items: Array = []
 var cur_item := -1
 var cur_bone: Variant = 9
-var meta := {"id": "", "name": "", "faction": "ALL", "description": "", "colours": ""}
+var meta := {"id": "", "name": "", "faction": "ALL", "description": "", "colours": "", "uid": "", "uid_for": "", "version": 0}
 var parts_cfg := {}
 var project_path := ""
 var export_dir := ""
@@ -67,7 +75,7 @@ var cam_dist := 3.2
 
 # tools
 var tab := 0  # 0 mesh, 1 parts, 2 weights, 3 bones, 4 character
-var tool := 0  # 0 brush, 1 joined
+var tool := 0  # 0 brush, 1 joined, 2 single face
 var view_mode := 0  # 0 parts, 1 weights, 2 material preview
 var brush_radius := 30.0
 var paint_strength := 0.25
@@ -82,10 +90,20 @@ var updating := false
 var stock_hand_pose := 0
 var stock_alpha := 0.35
 var stock_visible := {"body": true, "head": true, "back": true, "legs": true}
+var ref_visible := true  # View bar: the whole stock reference on / off (the Mesh tab picks the slots)
+var part_hidden := [false, false, false, false, false]  # View bar: faces of these parts are hidden and left alone by tools
+const SETTINGS := "user://settings.cfg"
+const RECENT_MAX := 10
+var cfg := ConfigFile.new()
 
 # animation
 var playing := false
 var motion_idx := -1
+var anim_override := {}  # Emotes tab: {frames, flags} played instead of motions[motion_idx]
+var hand_now := []  # [-X group, +X group] an emote's flags show now; empty: the Mesh tab's choice / every hand
+var stock_emotes := {}  # data/emotes.json: {categories, emotes}
+var emote := {}  # the custom emote being edited (see _emote_new)
+var emote_path := ""
 var frame := 0.0
 var anim_speed := 1.0
 
@@ -97,6 +115,7 @@ var dialogs := {}
 
 
 func _ready() -> void:
+	cfg.load(SETTINGS)
 	for s in SLOTS.slice(1):
 		parts_cfg[s] = {"mat": 0, "effects": "none", "spec_power": null, "spec_colour": null, "mm_channel": 0,
 			"flip_green": false, "textures": {}, "keep_stock_hands": true, "weapon_offset": [0.0, 0.0, 0.0], "preview_letter": "A", "lore": 0}
@@ -113,8 +132,32 @@ func _ready() -> void:
 		_test_pose(args[1], args[2] if args.size() > 2 else "")
 	elif args.size() >= 3 and args[0] == "--test":
 		_self_test(args[1], args[2])
+	elif args.size() >= 3 and args[0] == "--lp1":
+		_lp1_pipeline(args[1], args[2])
+	elif args.size() >= 2 and args[0] == "--export-ref":
+		if args.size() > 2:
+			_set_template(args[2])
+		var ok := _export_reference(args[1])
+		print(status.text)
+		get_tree().quit(0 if ok else 1)
+	elif args.size() >= 2 and args[0] == "--export-hands":
+		if args.size() > 2:
+			_set_template(args[2])
+		var ok := _export_hands(args[1])
+		print(status.text)
+		get_tree().quit(0 if ok else 1)
+	elif args.size() >= 3 and args[0] == "--emote-roundtrip":
+		_emote_roundtrip(int(args[1]), args[2])
+	elif args.size() >= 2 and args[0] == "--emote-test":
+		_emote_test(args[1])
+	elif args.size() >= 3 and args[0] == "--emote-compare":
+		_emote_roundtrip(int(args[1]), args[2], false)
+	elif args.size() >= 3 and args[0] == "--emote-shot":
+		_emote_shot(int(args[1]), args[2], int(args[3]) if args.size() > 3 else 10)
 	elif args.size() >= 3 and args[0] == "--test-blend":
 		_test_blend(args[1], args[2], args.slice(3))
+	elif args.size() >= 1 and args[0].ends_with(".lp2emote"):
+		_emote_open(args[0])
 	elif args.size() >= 1 and args[0].ends_with(".lp2char"):
 		_open_project(args[0])
 	elif args.size() >= 1:
@@ -134,8 +177,48 @@ func _load_data() -> void:
 		push_error("data/ missing: run tools/bake.py")
 		return
 	skel_data = sk
+	var em = _load_json("res://data/emotes.json")
+	stock_emotes = em if em else {}
+	_load_stock()
+	var m = _load_json("res://data/motions.json")
+	motions = m if m else []
+
+
+func _stock_file(slot: String, series: String) -> String:
+	# tools/bake.py: the 2900 parts as stock_<slot>.json, other series as stock_<slot>_<series>.json
+	return "res://data/stock_%s.json" % slot if series == "2900" else "res://data/stock_%s_%s.json" % [slot, series]
+
+
+func _templates() -> Array:
+	# [series, label] for the series baked into data/
+	var out := []
+	for t in TEMPLATES:
+		if FileAccess.file_exists(_stock_file("body", t[0])):
+			out.append(t)
+	return out
+
+
+func _set_template(series: String) -> void:
+	if not FileAccess.file_exists(_stock_file("body", series)):
+		_status("No reference data for the %s parts: run tools/bake.py --series %s" % [series, series])
+		series = "2900"
+	if series == template and not stock.is_empty():
+		return
+	template = series
+	_load_stock()
+	if skel:
+		_build_stock()
+	if ui.has("c_tpl"):
+		_refresh_meta_ui()
+
+
+func _load_stock() -> void:
+	stock.clear()
+	grid.clear()
+	grid_pos.clear()
+	floor_y = 0.0
 	for s in SLOTS.slice(1):
-		var d = _load_json("res://data/stock_%s.json" % s)
+		var d = _load_json(_stock_file(s, template))
 		if d:
 			stock[s] = d
 			var p: Array = d["positions"]
@@ -148,8 +231,6 @@ func _load_data() -> void:
 				grid[c].append(e)
 				grid_pos[e] = v
 				floor_y = min(floor_y, v.y)
-	var m = _load_json("res://data/motions.json")
-	motions = m if m else []
 
 
 func _v3(a) -> Vector3:
@@ -372,7 +453,7 @@ func _rebuild_skeleton() -> void:
 	for it in items:
 		dirty[it] = true
 	_update_pose_skin()
-	if motion_idx >= 0:
+	if _anim_frames().size() > 0:
 		_apply_frame()
 	elif pose_mode:
 		_apply_user_pose()
@@ -392,51 +473,74 @@ func _build_stock() -> void:
 			mi.skeleton = NodePath("..")
 			mi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 			stock_nodes[s] = mi
-		var d: Dictionary = stock[s]
-		var hp: Array = STOCK_HAND_SHOW[stock_hand_pose]
-		var p: Array = d["positions"]
-		var verts := PackedVector3Array()
-		var bones := PackedInt32Array()
-		var wts := PackedFloat32Array()
-		for i in p.size():
-			verts.append(_v3(p[i]))
-			var ws: Array = d["weights"][i]
-			for k in 4:
-				if k < ws.size():
-					bones.append(max(0, _bone_index(int(ws[k][0]))))
-					wts.append(ws[k][1])
-				else:
-					bones.append(0)
-					wts.append(0.0)
-		var idx := PackedInt32Array()
-		var tris: Array = d["triangles"]
-		var groups: Array = d["groups"]
-		for t in tris.size():
-			var g := int(groups[t])
-			if g >= 200 and g <= 207 and g != hp[1] and g != hp[2]:
-				continue
-			idx.append_array(PackedInt32Array([tris[t][0], tris[t][2], tris[t][1]]))
-		var nrm := PackedVector3Array()
-		nrm.resize(verts.size())
-		for t in range(0, idx.size(), 3):
-			var n := (verts[idx[t + 2]] - verts[idx[t]]).cross(verts[idx[t + 1]] - verts[idx[t]])
-			for k in 3:
-				nrm[idx[t + k]] += n
-		for i in nrm.size():
-			nrm[i] = nrm[i].normalized()
-		var a := []
-		a.resize(Mesh.ARRAY_MAX)
-		a[Mesh.ARRAY_VERTEX] = verts
-		a[Mesh.ARRAY_NORMAL] = nrm
-		a[Mesh.ARRAY_BONES] = bones
-		a[Mesh.ARRAY_WEIGHTS] = wts
-		a[Mesh.ARRAY_INDEX] = idx
-		var am := ArrayMesh.new()
-		am.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, a)
-		am.surface_set_material(0, stock_mat)
-		stock_nodes[s].mesh = am
+		stock_nodes[s].mesh = _stock_mesh(s, 1.0, Vector3.ZERO, stock_mat)
 		stock_nodes[s].skin = skin
-		stock_nodes[s].visible = stock_visible[s]
+		stock_nodes[s].visible = ref_visible and stock_visible[s]
+
+
+func _stock_mesh(s: String, k: float, off: Vector3, mat: Material, keep := Callable(), mirror := false) -> ArrayMesh:
+	# the stock part as a skinned mesh (bone indices = this app's skeleton order), positions (v + off) * k.
+	# mirror: x -> -x for files (modelling software is right-handed, LP2 left-handed; see Importer.load_file)
+	# keep(group) picks the faces; default: everything but the hand poses not shown (Mesh tab > Stock hands)
+	if not keep.is_valid():
+		var hp: Array = STOCK_HAND_SHOW[stock_hand_pose] if hand_now.is_empty() else ["", hand_now[0], hand_now[1]]
+		keep = func(g: int) -> bool: return g < 200 or g > 207 or g == hp[1] or g == hp[2]
+	var d: Dictionary = stock[s]
+	var p: Array = d["positions"]
+	var verts := PackedVector3Array()
+	var bones := PackedInt32Array()
+	var wts := PackedFloat32Array()
+	var remap := {}  # stock vertex -> mesh vertex (only the ones the kept faces use)
+	var idx := PackedInt32Array()
+	var tris: Array = d["triangles"]
+	var groups: Array = d["groups"]
+	for t in tris.size():
+		if not keep.call(int(groups[t])):
+			continue
+		for c in ([0, 1, 2] if mirror else [0, 2, 1]):
+			var i := int(tris[t][c])
+			if not remap.has(i):
+				remap[i] = verts.size()
+				var vp := (_v3(p[i]) + off) * k
+				if mirror:
+					vp.x = -vp.x
+				verts.append(vp)
+				var ws: Array = d["weights"][i]
+				for j in 4:
+					if j < ws.size():
+						bones.append(max(0, _bone_index(int(ws[j][0]))))
+						wts.append(ws[j][1])
+					else:
+						bones.append(0)
+						wts.append(0.0)
+			idx.append(remap[i])
+	if idx.is_empty():
+		return ArrayMesh.new()
+	var nrm := PackedVector3Array()
+	nrm.resize(verts.size())
+	for t in range(0, idx.size(), 3):
+		var n := (verts[idx[t + 2]] - verts[idx[t]]).cross(verts[idx[t + 1]] - verts[idx[t]])
+		for j in 3:
+			nrm[idx[t + j]] += n
+	for i in nrm.size():
+		nrm[i] = nrm[i].normalized()
+	var a := []
+	a.resize(Mesh.ARRAY_MAX)
+	a[Mesh.ARRAY_VERTEX] = verts
+	a[Mesh.ARRAY_NORMAL] = nrm
+	a[Mesh.ARRAY_BONES] = bones
+	a[Mesh.ARRAY_WEIGHTS] = wts
+	a[Mesh.ARRAY_INDEX] = idx
+	var am := ArrayMesh.new()
+	am.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, a)
+	am.surface_set_material(0, mat)
+	am.resource_name = s + "_mesh"
+	return am
+
+
+func _apply_stock_vis() -> void:
+	for s in stock_nodes:
+		stock_nodes[s].visible = ref_visible and stock_visible[s]
 
 
 # ---------------------------------------------------------------- item display
@@ -487,11 +591,13 @@ func _build_item(it) -> void:
 		heat[i] = it.weights[i].get(cur_bone, 0.0)
 	var buckets := [[], [], [], [], []]
 	for t in it.tri_count():
-		buckets[it.tri_part[t]].append(t)
+		var g: int = it.tri_group[t]
+		if hand_now.is_empty() or g < 200 or g > 207 or g == hand_now[0] or g == hand_now[1]:
+			buckets[it.tri_part[t]].append(t)
 	var order := [0, 1, 2] if it.xform.basis.determinant() < 0 else [0, 2, 1]
 	var am := ArrayMesh.new()
 	for s in 5:
-		if buckets[s].is_empty():
+		if buckets[s].is_empty() or part_hidden[s]:
 			continue
 		var V := PackedVector3Array()
 		var N := PackedVector3Array()
@@ -549,8 +655,8 @@ func _process(delta: float) -> void:
 	if dirty.size():
 		dirty.clear()
 		_update_info()
-	if playing and motion_idx >= 0:
-		var n: int = motions[motion_idx]["frames"].size()
+	if playing and _anim_frames().size() > 0:
+		var n: int = _anim_frames().size()
 		frame = fmod(frame + delta * 30.0 * anim_speed, n)
 		_apply_frame()
 		updating = true
@@ -560,11 +666,22 @@ func _process(delta: float) -> void:
 	overlay.queue_redraw()
 
 
+func _anim_frames() -> Array:
+	if not anim_override.is_empty():
+		return anim_override["frames"]
+	return motions[motion_idx]["frames"] if motion_idx >= 0 and motion_idx < motions.size() else []
+
+
 func _apply_frame() -> void:
-	if motion_idx < 0:
+	var frames := _anim_frames()
+	if frames.is_empty():
 		return
-	var frames: Array = motions[motion_idx]["frames"]
-	var f: Dictionary = frames[clampi(int(frame), 0, frames.size() - 1)]
+	var fi := clampi(int(frame), 0, frames.size() - 1)
+	var f: Dictionary = frames[fi]
+	if anim_override.has("flags"):
+		_show_hands(_emote_hands(int(anim_override["flags"][min(fi, anim_override["flags"].size() - 1)])))
+		if ui.has("e_strip"):
+			ui.e_strip.queue_redraw()
 	for k in f:
 		if not k.is_valid_int():
 			continue
@@ -793,6 +910,13 @@ func _build_ui() -> void:
 	left.add_child(bar)
 	bar.add_child(_btn("New", _new_project))
 	bar.add_child(_btn("Open", func(): _file_dialog("open", FileDialog.FILE_MODE_OPEN_FILE, ["*.lp2char ; Character project"], _open_project)))
+	ui.recent = MenuButton.new()
+	ui.recent.text = "Recent"
+	ui.recent.flat = false
+	ui.recent.tooltip_text = "Projects opened or saved lately (newest first)"
+	ui.recent.about_to_popup.connect(_fill_recent)
+	ui.recent.get_popup().id_pressed.connect(_on_recent)
+	bar.add_child(ui.recent)
 	bar.add_child(_btn("Save", _save))
 	bar.add_child(_btn("Save as", func(): _file_dialog("save", FileDialog.FILE_MODE_SAVE_FILE, ["*.lp2char ; Character project"], _save_project)))
 	bar.add_child(_btn("Export", _export_ask, "Build the custom part set (LPC_<id>/) into a folder"))
@@ -804,6 +928,7 @@ func _build_ui() -> void:
 	_ui_weights(_page(tabs, "Weights"))
 	_ui_bones(_page(tabs, "Bones"))
 	_ui_character(_page(tabs, "Character"))
+	_ui_emotes(_page(tabs, "Emotes"))
 	tabs.tab_changed.connect(_on_tab)
 
 	var right := VBoxContainer.new()
@@ -820,6 +945,23 @@ func _build_ui() -> void:
 	ui.view.size_flags_horizontal = Control.SIZE_FILL
 	top.add_child(ui.view)
 	top.add_child(_check("Bones", true, func(v): show_bones = v))
+	ui.ref_check = _check("Reference", true, func(v):
+		ref_visible = v
+		_apply_stock_vis(), "Show the stock reference character (the Mesh tab picks which of its parts)")
+	top.add_child(ui.ref_check)
+	ui.parts_menu = MenuButton.new()
+	ui.parts_menu.flat = false
+	ui.parts_menu.tooltip_text = "Hide finished parts of your mesh: hidden faces can't be selected, painted or changed"
+	var pm: PopupMenu = ui.parts_menu.get_popup()
+	pm.hide_on_checkable_item_selection = false
+	for i in 5:
+		pm.add_check_item(PART_NAMES[i].trim_prefix("(").trim_suffix(")") if i else "Unassigned", i)
+		pm.set_item_checked(i, true)
+	pm.add_separator()
+	pm.add_item("Show all", 100)
+	pm.id_pressed.connect(_on_parts_menu)
+	top.add_child(ui.parts_menu)
+	_update_parts_menu()
 	top.add_child(_check("X-ray brush", false, func(v): xray = v, "Brushes also reach faces turned away from the camera"))
 	top.add_child(_btn("Front", func(): _view(0.0)))
 	top.add_child(_btn("Side", func(): _view(PI / 2)))
@@ -847,6 +989,7 @@ func _build_ui() -> void:
 		names.append("%s (%d f)" % [m["name"], m["frames"].size()])
 	ui.motion = _option(names, func(i):
 		_rest_pose()
+		_set_anim({})
 		motion_idx = i - 1
 		frame = 0
 		ui.frame.max_value = max(1, motions[motion_idx]["frames"].size() - 1) if motion_idx >= 0 else 1
@@ -878,7 +1021,40 @@ func _view(yaw: float) -> void:
 	_update_camera()
 
 
+func _on_parts_menu(id: int) -> void:
+	if id == 100:
+		for i in 5:
+			part_hidden[i] = false
+	else:
+		part_hidden[id] = not part_hidden[id]
+	# hidden faces drop out of the selection, so Assign / Move etc. never touch what you can't see
+	for it in items:
+		for t in it.tri_count():
+			if part_hidden[it.tri_part[t]]:
+				it.sel[t] = 0
+	_update_parts_menu()
+	_mark_all()
+	_update_info()
+
+
+func _update_parts_menu() -> void:
+	var pm: PopupMenu = ui.parts_menu.get_popup()
+	var n := 0
+	for i in 5:
+		pm.set_item_checked(pm.get_item_index(i), not part_hidden[i])
+		n += 1 if part_hidden[i] else 0
+	ui.parts_menu.text = "Parts" if n == 0 else "Parts (%d hidden)" % n
+
+
+func _shown(it, t: int) -> bool:
+	return not part_hidden[it.tri_part[t]]
+
+
 func _toggle_play() -> void:
+	if not anim_override.is_empty():
+		playing = not playing
+		ui.play.text = "Pause" if playing else "Play"
+		return
 	if motions.is_empty():
 		return
 	if motion_idx < 0:
@@ -891,6 +1067,9 @@ func _toggle_play() -> void:
 
 func _on_tab(i: int) -> void:
 	tab = i
+	if i != 5 and not anim_override.is_empty():
+		_set_anim({})
+		_rest_pose()
 	if i == 2 and view_mode == 0:
 		ui.view.select(1)
 		view_mode = 1
@@ -937,6 +1116,8 @@ func _ui_mesh(v: VBoxContainer) -> void:
 	ui.t_scl = _xyz(v, "Scale", func(k, val): _set_xf(2, k, val), 0.01)
 	ui.t_uni = _spin(0.001, 1000, 0.01, 1, func(val): _set_uniform(val), true)
 	_row(v, "Uniform", [ui.t_uni])
+	_row(v, "", [_check("Whole model", whole_model, func(val): whole_model = val,
+		"Move / turn / scale every mesh together (one model in several pieces); off: only the selected mesh")])
 	_row(v, "", [_btn("Fit stock height", _fit_height, "Scale so the mesh is as tall as the stock character"),
 		_btn("Stand on floor", _stand, "Centre on X/Z and put the lowest point level with the stock feet"),
 		_btn("Mirror X", func(): _set_xf(2, 0, -ui.t_scl[0].value))])
@@ -946,8 +1127,7 @@ func _ui_mesh(v: VBoxContainer) -> void:
 		var ss: String = s
 		h.add_child(_check(s.capitalize(), true, func(val):
 			stock_visible[ss] = val
-			if stock_nodes.has(ss):
-				stock_nodes[ss].visible = val))
+			_apply_stock_vis()))
 	v.add_child(h)
 	_row(v, "Opacity", [_slider(0, 1, 0.01, stock_alpha, func(val):
 		stock_alpha = val
@@ -958,14 +1138,25 @@ func _ui_mesh(v: VBoxContainer) -> void:
 	_row(v, "Stock hands", [_option(hp, func(i):
 		stock_hand_pose = i
 		_build_stock())])
-	_note(v, "The stock 2900 parts (Femmes Fatales) on the game skeleton. Characters face +Z (the blue line on the floor).")
+	_row(v, "", [_btn("Export reference…", func():
+		_file_dialog("export_ref", FileDialog.FILE_MODE_SAVE_FILE, ["*.glb ; glTF binary", "*.gltf ; glTF"], _export_reference)
+		dialogs["export_ref"].current_file = "lp2_reference_%s.glb" % template,
+		"Save the template's stock parts (one mesh per part, plus each hand pose as its own mesh) with the full LP2 skeleton as glTF, in metres, feet on the floor, for modelling against in Blender etc.")])
+	_note(v, "The template's stock parts (Character tab: Femmes Fatales 2900 by default) on the game skeleton. Characters face +Z (the blue line on the floor).")
+
+
+func _xf_items() -> Array:
+	# the meshes the Transform fields act on: all of them (Whole model) or the selected one
+	if whole_model and items.size() > 1:
+		return items
+	return [_item()] if _item() else []
 
 
 func _apply_xf() -> void:
-	if _item():
-		_item().apply_transform()
-		dirty[_item()] = true
-		_refresh_item_ui()
+	for it in _xf_items():
+		it.apply_transform()
+		dirty[it] = true
+	_refresh_item_ui()
 
 
 func _item():
@@ -986,9 +1177,10 @@ func _set_xf(kind: int, k: int, val: float) -> void:
 	for c in 3:
 		if abs(s[c]) < 0.0001:
 			s[c] = 0.0001
-	it.xform = Transform3D(Basis.from_euler(r * (PI / 180.0)) * Basis.from_scale(s), p)
-	it.invalidate()
-	dirty[it] = true
+	for t in _xf_items():
+		t.xform = Transform3D(Basis.from_euler(r * (PI / 180.0)) * Basis.from_scale(s), p)
+		t.invalidate()
+		dirty[t] = true
 	if kind == 2 and k == 0:
 		_refresh_item_ui()
 
@@ -1009,11 +1201,13 @@ func _set_uniform(val: float) -> void:
 
 
 func _bounds(it) -> AABB:
-	var wp: PackedVector3Array = it.world_pos()
-	var bb := AABB(wp[0], Vector3())
-	for p in wp:
-		bb = bb.expand(p)
-	return bb
+	# one mesh, or with Whole model on, all of them
+	var list: Array = _xf_items() if whole_model else [it]
+	var bb = null
+	for m in list:
+		for p in m.world_pos():
+			bb = AABB(p, Vector3()) if bb == null else bb.expand(p)
+	return bb if bb != null else AABB()
 
 
 func _stock_height() -> float:
@@ -1101,7 +1295,9 @@ func _import(path: String) -> void:
 	if path.get_extension().to_lower() == "blend":
 		_import_blend(path)
 		return
-	var got := Importer.load_file(path)
+	var rig_path := path.get_basename() + ".lp2rig.json"
+	var rigged := path.get_extension().to_lower() == "obj" and FileAccess.file_exists(rig_path)  # game space: no mirror
+	var got := Importer.load_file(path, not rigged)
 	if got.is_empty():
 		_status("Nothing imported from %s (glb, gltf, fbx or obj with triangles)" % path)
 		return
@@ -1109,12 +1305,89 @@ func _import(path: String) -> void:
 		items.append(it)
 		dirty[it] = true
 	cur_item = items.size() - got.size()
-	_refresh_items()
-	_refresh_item_ui()
 	var n := 0
 	for it in got:
 		n += it.tri_count()
+	if rigged and got.size() == 1:
+		_apply_rig(_load_json(rig_path), got[0], rig_path)
+		return
+	_refresh_items()
+	_refresh_item_ui()
 	_status("Imported %d mesh(es), %d triangles from %s. Next: fit it (Mesh), cut it into parts (Parts)." % [got.size(), n, path.get_file()])
+
+
+func _apply_rig(rig, it, rig_path: String) -> void:
+	# <mesh>.lp2rig.json (lp2-tools/lp1rip.py: an LP1 character): its weights, parts, materials, textures and the
+	# joints to slide onto its own (Pose); Bind to stock pose then moves the mesh onto the game's joints
+	if not (rig is Dictionary) or rig.get("format") != "lp2rig":
+		_status("Not a rig file: %s" % rig_path)
+		return
+	var W: Array = rig["weights"]
+	for i in it.pos.size():
+		var w := {}
+		var vi: int = it.obj_v[i] if i < it.obj_v.size() else i
+		for e in (W[vi] if vi < W.size() else []):
+			w[int(e[0])] = float(e[1])
+		it.weights[i] = w
+	var TP: Array = rig.get("tri_part", [])
+	var TM: Array = rig.get("tri_mat", [])
+	for t in it.tri_count():
+		if t < TP.size():
+			it.tri_part[t] = max(0, SLOTS.find(TP[t]))
+		if t < TM.size():
+			it.tri_mat[t] = int(TM[t])
+	var rm: Dictionary = rig.get("meta", {})
+	for k in ["id", "name", "faction"]:
+		if rm.has(k):
+			meta[k] = rm[k]
+	_set_template(str(rig.get("template", "2900")))
+	for s in rig.get("parts", {}):
+		var pc: Dictionary = rig["parts"][s]
+		parts_cfg[s]["textures"] = pc.get("textures", {})
+		if pc.has("mat"):
+			parts_cfg[s]["mat"] = int(pc["mat"])
+		if pc.has("hand_cell"):
+			parts_cfg[s]["hand_cell"] = pc["hand_cell"]
+			parts_cfg[s]["keep_stock_hands"] = true
+	# slide the listed joints onto the rig's places (parents first); the rest keep their place under their parent
+	pose.clear()
+	pose_move.clear()
+	var J: Dictionary = rig.get("joints", {})
+	var g := []
+	for i in skel.get_bone_count():
+		var l := skel.get_bone_rest(i)
+		var p := skel.get_bone_parent(i)
+		var key = bone_keys[i]
+		if key is int and J.has(str(key)):
+			var target := _v3(J[str(key)])
+			var desired: Vector3 = (g[p].affine_inverse() * target) if p >= 0 else target
+			var mv := desired - l.origin
+			if mv.length() > 0.001:
+				pose_move[key] = mv
+				l.origin = desired
+		g.append(g[p] * l if p >= 0 else l)
+	_build_item(it)
+	_refresh_items()
+	_set_pose_mode(true)
+	_refresh_all_ui()
+	_status("%s: one mesh, %d triangles, with its rig: weights, parts, textures; %d joints slid onto its own (Bones tab). Check them, then Bind to stock pose." % [rig_path.get_file().get_basename(), it.tri_count(), pose_move.size()])
+
+
+func _lp1_pipeline(obj: String, outdir: String) -> void:
+	# --lp1 OBJ OUTDIR: a lp1rip.py character straight through: import with its rig, bind, save the project beside it, export
+	_import(obj)
+	if pose_move.is_empty():
+		print("no rig file beside %s" % obj)
+		get_tree().quit(1)
+		return
+	_pose_bind()
+	_update_info()
+	print(ui.info.text)
+	_save_project(obj.get_basename() + ".lp2char")
+	for it in items:
+		_build_item(it)
+	print(_export(outdir))
+	get_tree().quit()
 
 
 # A .blend needs Blender to read it: tools/blend_import.py runs inside it and writes meshes, weights and custom bones as JSON.
@@ -1189,9 +1462,9 @@ func _import_blend(path: String) -> bool:
 # -- Parts tab
 
 func _ui_parts(v: VBoxContainer) -> void:
-	_row(v, "Tool", [_option(["Brush", "Joined (click)"], func(i): tool = i)])
+	_row(v, "Tool", [_option(["Brush", "Joined (click)", "Single face"], func(i): tool = i)])
 	_row(v, "Brush size", [_slider(4, 200, 1, brush_radius, func(val): brush_radius = val)])
-	_note(v, "LMB selects, Ctrl+LMB deselects. Joined: every face connected to the clicked one.")
+	_note(v, "LMB selects, Ctrl+LMB deselects. Joined: every face connected to the clicked one. Single face: only the face under the cursor (drag to run over several).")
 	_row(v, "Select", [_btn("All", func(): _select_all(1)), _btn("None", func(): _select_all(0)),
 		_btn("Invert", func(): _select_all(-1)), _btn("Grow", _grow)])
 	var sp := []
@@ -1217,7 +1490,14 @@ func _ui_parts(v: VBoxContainer) -> void:
 	_row(v, "Hand pose", [ui.hand, _btn("Set", func():
 		_assign_part(1)
 		_assign_group(HAND_POSES[ui.hand.selected][1]))])
-	_note(v, "Replacing hands: select your hand faces, set them to the pose they are modelled in. Poses you don't author keep the stock hands (Character > Body > keep stock hands). Grip and Open need both hands; the others are the +X hand only.")
+	_row(v, "Hand files", [_btn("Export hands…", func():
+		_file_dialog("export_hands", FileDialog.FILE_MODE_SAVE_FILE, ["*.glb ; glTF binary", "*.gltf ; glTF"], _export_hands)
+		dialogs["export_hands"].current_file = "lp2_hands_%s.glb" % template,
+		"Save the template's stock hand poses as RHand_<Pose> / LHand_<Pose> meshes, each with its wrist at 0,0,0 (glTF, metres)"),
+		_btn("Import hands…", func(): _file_dialog("import_hands", FileDialog.FILE_MODE_OPEN_FILE,
+			["*.glb, *.gltf, *.fbx, *.obj ; Meshes"], _import_hands),
+			"Bring back RHand_<Pose> / LHand_<Pose> meshes (wrist at 0,0,0): each goes on its wrist as that hand pose, weighted like the stock hand")])
+	_note(v, "Replacing hands: select your hand faces, set them to the pose they are modelled in. Poses you don't author keep the stock hands (Character > Body > keep stock hands). Grip and Open need both hands; the others are the right (+X) hand only.")
 	ui.mat = _spin(-1, 15, 1, -1, func(_v): pass)
 	_row(v, "Material", [ui.mat, _btn("Set", func(): _assign_mat(int(ui.mat.value)))])
 	_note(v, "Template material index, -1 = the part's default (Character tab).")
@@ -1253,14 +1533,18 @@ func _any_selected() -> bool:
 func _select_all(val: int) -> void:
 	_for_items(func(it):
 		for t in it.tri_count():
-			it.sel[t] = (1 - it.sel[t]) if val < 0 else val)
+			if _shown(it, t):
+				it.sel[t] = (1 - it.sel[t]) if val < 0 else val)
 
 
 func _grow() -> void:
-	_for_items(func(it): it.grow_selection())
+	_for_items(func(it): it.grow_selection(part_hidden))
 
 
 func _select_part(p: int) -> void:
+	if part_hidden[p]:
+		_status("%s is hidden (View bar: Parts)" % PART_NAMES[p])
+		return
 	_for_items(func(it):
 		for t in it.tri_count():
 			if it.tri_part[t] == p:
@@ -1268,11 +1552,11 @@ func _select_part(p: int) -> void:
 
 
 func _sel_tris(it) -> Array:
-	# the selected triangles, or all when nothing anywhere is selected
+	# the selected triangles, or all shown ones when nothing anywhere is selected (hidden parts are left alone)
 	var all := not _any_selected()
 	var out := []
 	for t in it.tri_count():
-		if all or it.sel[t]:
+		if (all and _shown(it, t)) or it.sel[t]:
 			out.append(t)
 	return out
 
@@ -1653,6 +1937,8 @@ func _ui_bones(v: VBoxContainer) -> void:
 	_row(v, "", [ui.pose_on])
 	ui.pose_rot = _xyz(v, "Turn (deg)", _set_pose_turn, 1.0)
 	_note(v, "Turn: the selected joint's rotation about the world X / Y / Z axes (Euler, Y-X-Z order), children follow.")
+	ui.pose_slide = _xyz(v, "Slide (cm)", _set_pose_slide, 0.25)
+	_note(v, "Slide: move the joint itself (Shift+drag in the view), e.g. onto a mesh's shoulder or knee when its proportions differ; children follow. Bind then moves the mesh onto the game's joints.")
 	_row(v, "", [_btn("Reset joint", func(): _pose_reset(false)), _btn("Reset all", func(): _pose_reset(true))])
 	_row(v, "", [_btn("Mirror joint", func(): _pose_mirror(false), "The other side's joint (l_ / r_) gets this one's turn, mirrored"),
 		_btn("Mirror -X side to +X", func(): _pose_mirror(true), "Every l_ joint's turn copied to its r_ joint, mirrored")])
@@ -1801,9 +2087,12 @@ func _refresh_bone_ui() -> void:
 		ui.b_info.text = "Game joint: fixed. Select it and Add bone / Add chain to hang custom bones off it."
 	if ui.has("pose_rot"):
 		var e := _pose_turn(cur_bone).get_euler()
+		var mv: Vector3 = pose_move.get(cur_bone, Vector3())
 		for k in 3:
 			ui.pose_rot[k].value = snappedf(rad_to_deg(e[k]), 0.1)
 			ui.pose_rot[k].editable = pose_mode
+			ui.pose_slide[k].value = snappedf(mv[k], 0.01)
+			ui.pose_slide[k].editable = pose_mode
 		ui.pose_on.button_pressed = pose_mode
 	updating = false
 	if ui.has("bone_list"):
@@ -1833,6 +2122,11 @@ func _ui_character(v: VBoxContainer) -> void:
 	ui.c_name_n = _note(v, "")
 	ui.c_fac = _option(FACTION_NAMES, func(i): meta["faction"] = FACTIONS[i])
 	_row(v, "Faction", [ui.c_fac])
+	ui.c_tpl = _option([], func(i):
+		if not updating:
+			_set_template(ui.c_tpl.get_item_metadata(i)))
+	_row(v, "Template", [ui.c_tpl])
+	_note(v, "The stock parts the set is built on: their materials, hands and hand poses, and the reference shown in the view. All share one skeleton.")
 	ui.c_desc = TextEdit.new()
 	ui.c_desc.custom_minimum_size.y = 60
 	ui.c_desc.size_flags_horizontal = Control.SIZE_EXPAND_FILL
@@ -1987,6 +2281,12 @@ func _refresh_meta_ui() -> void:
 	ui.c_id.text = meta["id"]
 	ui.c_name.text = meta["name"]
 	ui.c_fac.select(max(0, FACTIONS.find(meta["faction"])))
+	ui.c_tpl.clear()
+	for t in _templates():
+		ui.c_tpl.add_item(t[1])
+		ui.c_tpl.set_item_metadata(ui.c_tpl.item_count - 1, t[0])
+		if t[0] == template:
+			ui.c_tpl.select(ui.c_tpl.item_count - 1)
 	ui.c_desc.text = meta["description"]
 	ui.c_col.text = meta["colours"]
 	updating = false
@@ -2023,6 +2323,8 @@ func _pick_tri(p: Vector2) -> Array:
 			continue
 		var wp: PackedVector3Array = it.world_pos()
 		for t in it.tri_count():
+			if not _shown(it, t):
+				continue
 			var a := wp[it.tris[t * 3]]
 			var e1 := wp[it.tris[t * 3 + 1]] - a
 			var e2 := wp[it.tris[t * 3 + 2]] - a
@@ -2062,7 +2364,7 @@ func _brush_select(p: Vector2, val: int) -> void:
 		var fs := -1.0 if it.xform.basis.determinant() < 0 else 1.0
 		var changed := false
 		for t in it.tri_count():
-			if it.sel[t] == val:
+			if it.sel[t] == val or not _shown(it, t):
 				continue
 			var a := wp[it.tris[t * 3]]
 			var b := wp[it.tris[t * 3 + 1]]
@@ -2086,8 +2388,16 @@ func _brush_paint(p: Vector2, remove: bool) -> void:
 			continue
 		var wp: PackedVector3Array = it.world_pos()
 		var wn: PackedVector3Array = it.world_nrm()
+		var shown := PackedByteArray()  # vertices on at least one shown face
+		shown.resize(wp.size())
+		for t in it.tri_count():
+			if _shown(it, t):
+				for k in 3:
+					shown[it.tris[t * 3 + k]] = 1
 		var changed := false
 		for i in wp.size():
+			if not shown[i]:
+				continue
 			var sp = _on_screen(wp[i])
 			if sp == null:
 				continue
@@ -2137,10 +2447,14 @@ func _tool_at(p: Vector2, first: bool, ctrl: bool) -> void:
 			_rest_pose()
 		if tool == 0:
 			_brush_select(p, 0 if ctrl else 1)
+		elif tool == 2:
+			var h := _pick_tri(p)
+			if h[0] != null and h[0].set_tri_selected(h[1], 0 if ctrl else 1):
+				dirty[h[0]] = true
 		elif first:
 			var h := _pick_tri(p)
 			if h[0] != null:
-				h[0].select_island(h[1], 0 if ctrl else 1)
+				h[0].select_island(h[1], 0 if ctrl else 1, part_hidden)
 				dirty[h[0]] = true
 	elif tab == 2:
 		if first and ctrl:
@@ -2154,6 +2468,8 @@ func _tool_at(p: Vector2, first: bool, ctrl: bool) -> void:
 		if first:
 			_pick_joint(p)
 			pose_drag = p
+		elif Input.is_key_pressed(KEY_SHIFT):
+			_pose_slide_to(p)
 		else:
 			_pose_drag_to(p)
 	elif tab == 3 and first:
@@ -2223,11 +2539,12 @@ func _new_project() -> void:
 	items.clear()
 	custom_bones.clear()
 	pose.clear()
+	pose_move.clear()
 	pose_mode = false
 	cur_item = -1
 	cur_bone = 9
 	project_path = ""
-	meta = {"id": "", "name": "", "faction": "ALL", "description": "", "colours": ""}
+	meta = {"id": "", "name": "", "faction": "ALL", "description": "", "colours": "", "uid": "", "uid_for": "", "version": 0}
 	_ready_parts()
 	_rebuild_skeleton()
 	_refresh_all_ui()
@@ -2236,7 +2553,7 @@ func _new_project() -> void:
 func _ready_parts() -> void:
 	for s in SLOTS.slice(1):
 		parts_cfg[s] = {"mat": 0, "effects": "none", "spec_power": null, "spec_colour": null, "mm_channel": 0,
-			"flip_green": false, "textures": {}, "keep_stock_hands": true, "weapon_offset": [0.0, 0.0, 0.0], "preview_letter": "A"}
+			"flip_green": false, "textures": {}, "keep_stock_hands": true, "weapon_offset": [0.0, 0.0, 0.0], "preview_letter": "A", "lore": 0}
 
 
 func _bones_out() -> Array:
@@ -2264,14 +2581,19 @@ func _save_project(path: String) -> void:
 	for k in pose:
 		var q: Quaternion = pose[k]
 		po.append([k, q.x, q.y, q.z, q.w])
+	var pm := []
+	for k in pose_move:
+		var mv: Vector3 = pose_move[k]
+		pm.append([k, mv.x, mv.y, mv.z])
 	var d := {"format": "lp2char", "version": 1, "meta": meta, "parts": parts_cfg, "bones": _bones_out(), "meshes": m,
-		"export_dir": export_dir, "pose": po, "pose_mode": pose_mode}
+		"export_dir": export_dir, "pose": po, "pose_move": pm, "pose_mode": pose_mode, "template": template}
 	var f := FileAccess.open(path, FileAccess.WRITE)
 	if f == null:
 		_status("Can't write %s" % path)
 		return
 	f.store_string(JSON.stringify(d))
 	project_path = path
+	_remember(path)
 	_status("Saved %s" % path)
 
 
@@ -2302,11 +2624,256 @@ func _open_project(path: String) -> void:
 	export_dir = d.get("export_dir", "")
 	for e in d.get("pose", []):
 		pose[e[0] if e[0] is String else int(e[0])] = Quaternion(e[1], e[2], e[3], e[4]).normalized()
+	for e in d.get("pose_move", []):
+		pose_move[e[0] if e[0] is String else int(e[0])] = Vector3(e[1], e[2], e[3])
+	_set_template(str(d.get("template", "2900")))
 	pose_mode = d.get("pose_mode", false)
 	cur_item = 0 if items.size() else -1
 	_rebuild_skeleton()
 	_refresh_all_ui()
+	_remember(path)
 	_status("Opened %s" % path)
+
+
+func _remember(path: String) -> void:
+	path = ProjectSettings.globalize_path(path)
+	if path.begins_with(OS.get_user_data_dir()):  # the headless checks' own projects
+		return
+	var list: Array = cfg.get_value("recent", "list", [])
+	list.erase(path)
+	list.push_front(path)
+	cfg.set_value("recent", "list", list.slice(0, RECENT_MAX))
+	cfg.save(SETTINGS)
+
+
+func _fill_recent() -> void:
+	var pop: PopupMenu = ui.recent.get_popup()
+	pop.clear()
+	var list: Array = cfg.get_value("recent", "list", [])
+	for i in list.size():
+		var p: String = list[i]
+		var here := FileAccess.file_exists(p)
+		pop.add_item("%s%s   (%s)" % [p.get_file().get_basename(), "" if here else "  [missing]", p.get_base_dir()], i)
+		pop.set_item_disabled(pop.item_count - 1, not here)
+		pop.set_item_tooltip(pop.item_count - 1, p)
+	if list.is_empty():
+		pop.add_item("(nothing yet)", -1)
+		pop.set_item_disabled(pop.item_count - 1, true)
+	else:
+		pop.add_separator()
+		pop.add_item("Clear list", 1000)
+
+
+func _on_recent(id: int) -> void:
+	if id == 1000:
+		cfg.set_value("recent", "list", [])
+		cfg.save(SETTINGS)
+		return
+	var list: Array = cfg.get_value("recent", "list", [])
+	if id >= 0 and id < list.size():
+		_open_project(list[id])
+
+
+func _export_reference(path: String) -> bool:
+	# the template's stock parts, one skinned mesh per part, on the stock skeleton: glTF in metres, feet at y = 0,
+	# mirrored into right-handed space so it looks right in modelling software (l_hand is the character's left there too)
+	if not (path.ends_with(".glb") or path.ends_with(".gltf")):
+		path += ".glb"
+	var off := Vector3(0, -floor_y, 0)
+	var root := Node3D.new()
+	root.name = "LP2_reference_%s" % template
+	var sk := Skeleton3D.new()
+	sk.name = "LP2_skeleton"
+	root.add_child(sk)
+	var gr := []
+	var mb := Basis.from_scale(Vector3(-1, 1, 1))
+	for d in skel_data:  # same order as the app's skeleton, so _bone_index works for the weights
+		var i := sk.add_bone(d["name"])
+		var rest := _mat_xf(d["local"])
+		rest.origin *= 0.01
+		rest = Transform3D(mb * rest.basis * mb, mb * rest.origin)
+		var g := rest
+		if d["parent"] != null:
+			var pi: int = joint_bone[int(d["parent"])]
+			sk.set_bone_parent(i, pi)
+			g = gr[pi] * rest
+		else:
+			rest.origin += off * 0.01
+			g = rest
+		sk.set_bone_rest(i, rest)
+		gr.append(g)
+	sk.reset_bone_poses()
+	var sn := Skin.new()
+	for i in sk.get_bone_count():
+		sn.add_named_bind(sk.get_bone_name(i), gr[i].affine_inverse())
+	# one mesh per part (the body without its hands), then each stock hand pose as its own mesh, named after
+	# the pose, the character's side (-X = left: LP2 is left-handed) and its mesh group
+	var parts := []
+	for s in SLOTS.slice(1):
+		if stock.has(s):
+			parts.append(["ref_" + s, s, s, func(g: int) -> bool: return g < 200 or g > 207])  # bare "head" clashes with the head bone
+	if stock.has("body"):
+		for e in HAND_POSES:
+			var g: int = e[1]
+			var pose_name: String = e[0].get_slice(",", 0).to_lower()
+			var side := "L" if e[0].contains("-X") else "R"
+			parts.append(["ref_hand_%s_%s_%d" % [pose_name, side, g], "body", "hand", func(gg: int) -> bool: return gg == g])
+	for e in parts:
+		var mat := StandardMaterial3D.new()
+		mat.resource_name = "mat_" + e[2]
+		mat.albedo_color = PART_COLOURS[SLOTS.find(e[1])].lerp(Color(0.75, 0.75, 0.78), 0.5 if e[2] != "hand" else 0.75)
+		var am := _stock_mesh(e[1], 0.01, off, mat, e[3], true)
+		if am.get_surface_count() == 0 or am.surface_get_array_len(0) == 0:
+			continue
+		am.resource_name = e[0].trim_prefix("ref_") + "_mesh"
+		var mi := MeshInstance3D.new()
+		mi.name = e[0]
+		sk.add_child(mi)
+		mi.mesh = am
+		mi.skeleton = NodePath("..")
+		mi.skin = sn
+	var doc := GLTFDocument.new()
+	var st := GLTFState.new()
+	var err := doc.append_from_scene(root, st)
+	if err == OK:
+		err = doc.write_to_filesystem(st, path)
+	root.free()
+	if err == OK:
+		_status("Reference (%s, %d bones, parts + %d hand poses) saved to %s" % [template, gr.size(), HAND_POSES.size(), path])
+	else:
+		_status("Couldn't write %s (error %d)" % [path, err])
+	return err == OK
+
+
+func _hand_poses() -> Array:
+	# [file name, mesh group, wrist joint] per stock hand pose: LHand_Grip ... (-X = the character's left)
+	var out := []
+	for e in HAND_POSES:
+		var left: bool = e[0].contains("-X")
+		out.append(["%sHand_%s" % ["L" if left else "R", e[0].get_slice(",", 0)], e[1], 15 if left else 19])
+	return out
+
+
+func _export_hands(path: String) -> bool:
+	if not (path.ends_with(".glb") or path.ends_with(".gltf")):
+		path += ".glb"
+	if not stock.has("body"):
+		_status("No stock body loaded")
+		return false
+	var root := Node3D.new()
+	root.name = "LP2_hands_%s" % template
+	var mat := StandardMaterial3D.new()
+	mat.resource_name = "mat_hand"
+	mat.albedo_color = Color(0.8, 0.7, 0.65)
+	var n := 0
+	for e in _hand_poses():
+		var g: int = e[1]
+		var wrist: Vector3 = global_rest[_bone_index(e[2])].origin
+		var am := _stock_mesh("body", 0.01, -wrist, mat, func(gg: int) -> bool: return gg == g, true)
+		if am.get_surface_count() == 0:
+			continue
+		# a plain mesh: drop the skin data
+		var a := am.surface_get_arrays(0)
+		a[Mesh.ARRAY_BONES] = null
+		a[Mesh.ARRAY_WEIGHTS] = null
+		var pm := ArrayMesh.new()
+		pm.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, a)
+		pm.surface_set_material(0, mat)
+		pm.resource_name = e[0] + "_mesh"
+		var mi := MeshInstance3D.new()
+		mi.name = e[0]
+		mi.mesh = pm
+		root.add_child(mi)
+		n += 1
+	var doc := GLTFDocument.new()
+	var st := GLTFState.new()
+	var err := doc.append_from_scene(root, st)
+	if err == OK:
+		err = doc.write_to_filesystem(st, path)
+	root.free()
+	if err == OK:
+		_status("%d stock hands (%s) saved to %s, wrists at 0,0,0" % [n, template, path])
+	else:
+		_status("Couldn't write %s (error %d)" % [path, err])
+	return err == OK
+
+
+func _import_hands(path: String) -> int:
+	# meshes named RHand_<Pose> / LHand_<Pose> (wrist at 0,0,0) -> body faces in that pose's group, on the wrist,
+	# weighted like the nearest stock vertex of the same pose. A mesh already named so in the project is replaced.
+	var got := Importer.load_file(path)
+	var poses := _hand_poses()
+	var posed := _pose_globals() if pose_mode else global_rest
+	var d: Dictionary = stock.get("body", {})
+	var done := []
+	var skipped := []
+	for it in got:
+		var e = null
+		var nm := String(it.name).to_lower()
+		for pe in poses:
+			var key: String = pe[0].to_lower()
+			var nx := nm.substr(key.length(), 1)  # "RHand_Grip.001" / "_001" still count, "RHand_Gripper" doesn't
+			if nm.begins_with(key) and not (nx >= "a" and nx <= "z"):
+				e = pe
+				break
+		if e == null:
+			skipped.append(it.name)
+			continue
+		var g: int = e[1]
+		var bi := _bone_index(e[2])
+		var rest: Transform3D = global_rest[bi]
+		var to_pose: Transform3D = posed[bi] * rest.affine_inverse()
+		# the stock hand of this pose, for the weights
+		var sv := []
+		if not d.is_empty():
+			var seen := {}
+			for t in d["triangles"].size():
+				if int(d["groups"][t]) == g:
+					for i in d["triangles"][t]:
+						seen[int(i)] = true
+			for i in seen:
+				sv.append(i)
+		var nb := to_pose.basis.inverse().transposed()
+		for i in it.pos.size():
+			var rp: Vector3 = it.pos[i] + rest.origin
+			var best := -1
+			var bd := INF
+			for j in sv:
+				var dd := rp.distance_squared_to(_v3(d["positions"][j]))
+				if dd < bd:
+					bd = dd
+					best = j
+			var w := {}
+			if best >= 0:
+				for jw in d["weights"][best]:
+					w[int(jw[0])] = float(jw[1])
+			else:
+				w[e[2]] = 1.0
+			it.weights[i] = w
+			it.pos[i] = to_pose * rp
+			it.nrm[i] = (nb * it.nrm[i]).normalized()
+		it.name = e[0]
+		it.tri_part.fill(1)
+		it.tri_group.fill(g)
+		it.invalidate()
+		for k in range(items.size() - 1, -1, -1):
+			if items[k].name == e[0]:
+				if items[k].node:
+					items[k].node.queue_free()
+				items.remove_at(k)
+		items.append(it)
+		dirty[it] = true
+		done.append(e[0])
+	cur_item = items.size() - 1
+	_refresh_items()
+	_refresh_item_ui()
+	_update_info()
+	if done.is_empty():
+		_status("No hands in %s: name the meshes RHand_<Pose> / LHand_<Pose> (%s)" % [path.get_file(), ", ".join(poses.map(func(x): return x[0]))])
+	else:
+		_status("Hands in: %s%s. They replace those stock poses on export (Body part)." % [", ".join(done),
+			"" if skipped.is_empty() else "  (not hands, skipped: %s)" % ", ".join(skipped)])
+	return done.size()
 
 
 func _export_ask() -> void:
@@ -2321,11 +2888,20 @@ func _export_json() -> Dictionary:
 		if it.visible:
 			m.append(it.export_dict())
 	return {"id": meta["id"], "name": meta["name"], "faction": meta["faction"], "description": meta["description"],
-		"colours": meta["colours"], "parts": parts_cfg, "bones": _bones_out(), "meshes": m}
+		"colours": meta["colours"], "uid": meta["uid"], "version": meta["version"], "parts": parts_cfg, "bones": _bones_out(), "meshes": m, "template": template}
 
 
 func _export(dir: String) -> String:
 	export_dir = dir
+	# the set's identity: a uid fixed while the set id stays the same (a new id = a new set), and a version bumped
+	# on every export (the game's Recent Items compares them to tell an older copy of a set from a newer one)
+	if str(meta.get("uid", "")) == "" or str(meta.get("uid_for", "")) != str(meta["id"]):
+		meta["uid"] = Crypto.new().generate_random_bytes(16).hex_encode()
+		meta["uid_for"] = str(meta["id"])
+		meta["version"] = 0
+	meta["version"] = int(meta.get("version", 0)) + 1
+	if project_path != "":
+		_save_project(project_path)   # keep the bumped version
 	var tmp := OS.get_user_data_dir().path_join("export_project.json")
 	var f := FileAccess.open(tmp, FileAccess.WRITE)
 	f.store_string(JSON.stringify(_export_json()))
@@ -2430,6 +3006,9 @@ func _pose_globals() -> Array:
 		var q = pose.get(bone_keys[i])
 		if q != null:
 			l.basis = Basis(l.basis.get_rotation_quaternion() * q)
+		var mv = pose_move.get(bone_keys[i])
+		if mv != null:
+			l.origin += mv
 		var p := skel.get_bone_parent(i)
 		out.append(out[p] * l if p >= 0 else l)
 	return out
@@ -2457,6 +3036,9 @@ func _apply_user_pose() -> void:
 		var q = pose.get(bone_keys[i])
 		if q != null:
 			skel.set_bone_pose_rotation(i, skel.get_bone_rest(i).basis.get_rotation_quaternion() * q)
+		var mv = pose_move.get(bone_keys[i])
+		if mv != null:
+			skel.set_bone_pose_position(i, skel.get_bone_rest(i).origin + mv)
 
 
 func _pose_frame(i: int, g: Array) -> Quaternion:
@@ -2503,7 +3085,35 @@ func _set_pose_mode(on: bool) -> void:
 	_update_pose_skin()
 	_mark_all()
 	_refresh_bone_ui()
-	_status("Pose mode on: click a joint and drag to turn it." if on else "Pose mode off: the skeleton is back at rest (the pose is kept).")
+	_status("Pose mode on: click a joint and drag to turn it (Shift+drag slides it)." if on else "Pose mode off: the skeleton is back at rest (the pose is kept).")
+
+
+func _set_pose_slide(k: int, val: float) -> void:
+	if updating or not pose_mode:
+		return
+	var mv: Vector3 = pose_move.get(cur_bone, Vector3())
+	mv[k] = val
+	if mv.length() < 0.001:
+		pose_move.erase(cur_bone)
+	else:
+		pose_move[cur_bone] = mv
+	_pose_changed()
+
+
+func _pose_slide_to(p: Vector2) -> void:
+	# Shift+drag: the joint follows the mouse in the plane facing the camera
+	var i := _bone_index(cur_bone)
+	if i < 0:
+		return
+	var jw := world.to_global(_bone_world(i))
+	var depth := (jw - cam.global_position).dot(-cam.global_transform.basis.z)
+	var a := world.to_local(cam.project_position(pose_drag, depth))
+	var b := world.to_local(cam.project_position(p, depth))
+	pose_drag = p
+	var pi := skel.get_bone_parent(i)
+	var pb: Basis = _pose_globals()[pi].basis if pi >= 0 else Basis()
+	pose_move[cur_bone] = pose_move.get(cur_bone, Vector3()) + pb.inverse() * (b - a)
+	_pose_changed()
 
 
 func _set_pose_turn(k: int, val: float) -> void:
@@ -2536,8 +3146,10 @@ func _pose_drag_to(p: Vector2) -> void:
 func _pose_reset(all: bool) -> void:
 	if all:
 		pose.clear()
+		pose_move.clear()
 	else:
 		pose.erase(cur_bone)
+		pose_move.erase(cur_bone)
 	_pose_changed()
 	_status("Pose cleared." if all else "Joint reset.")
 
@@ -2574,6 +3186,11 @@ func _pose_mirror(all: bool) -> void:
 		if all and not skel.get_bone_name(i).begins_with("l_"):
 			continue
 		_set_turn(o, _mirror_turn(_pose_turn(key)))
+		var mv = pose_move.get(key)
+		if mv != null:
+			pose_move[o] = Vector3(-mv.x, mv.y, mv.z)
+		else:
+			pose_move.erase(o)
 		done += 1
 	_pose_changed()
 	_status("Mirrored %d joint(s)." % done if done else "No other-side joint for %s." % _bone_label(cur_bone))
@@ -2626,7 +3243,7 @@ func _posed_grid() -> void:
 
 
 func _pose_bind() -> void:
-	if pose.is_empty():
+	if pose.is_empty() and pose_move.is_empty():
 		_status("No pose to bind: the mesh is already taken as the stock pose.")
 		return
 	var g := _pose_globals()
@@ -2673,6 +3290,7 @@ func _pose_bind() -> void:
 		it.invalidate()
 		dirty[it] = true
 	pose.clear()
+	pose_move.clear()
 	pose_mode = false
 	_rest_pose()
 	_update_pose_skin()
@@ -2765,3 +3383,552 @@ func _test_pose(mesh: String, png := "") -> void:
 	mean /= rest.size()
 	print("copy weights from the posed stock: %.1f%% same main bone; bind mean error %.2f cm, worst %.1f cm (%s)" % [100.0 * same / rest.size(), mean, err, "PASS" if mean < 1.0 else "FAIL"])
 	get_tree().quit()
+
+
+# ---------------------------------------------------------------- Emotes tab
+# A custom emote (.lp2emote, JSON): name, category (a stock one or a new name), lore tag (as parts: 0 / 1 / 2),
+# loop, and its motion sampled per frame at 30 fps (frames as data/motions.json) with per-frame flags: the game's
+# motion flag bits (lp2-tools/lp2emotes.py): hand poses, weapon hidden, the cancel levels. Hand groups shown here:
+# -X hand 200 grip / 202 open (the game's OPEN_RIGHT_HAND); +X hand 201 grip, 203 open, 204 fist, 205 peace,
+# 206 point, 207 thumb (its *_LEFT_HAND flags).
+
+const EMOTE_DEFAULT_FLAGS := 0xF0000000  # the cancel levels every stock emote carries
+const EMOTE_HAND_BITS := 0x3F00000
+const EMOTE_WEAPON_OFF := 0x4000000
+const EMOTE_RIGHT := [["Grip", 0], ["Open", 0x100000]]  # -X hand
+const EMOTE_LEFT := [["Grip", 0], ["Open", 0x400000], ["Fist", 0x800000], ["Peace", 0x1000000], ["Point", 0x2000000],
+	["Thumb", 0x200000]]  # +X hand
+const EMOTE_LEFT_GROUPS := {0x200000: 207, 0x400000: 203, 0x800000: 204, 0x1000000: 205, 0x2000000: 206}
+const EMOTE_NAME_MAX := 40  # bytes
+
+
+func _emote_hands(bits: int) -> Array:
+	var l := 201
+	for b in EMOTE_LEFT_GROUPS:
+		if bits & b:
+			l = EMOTE_LEFT_GROUPS[b]
+			break
+	return [202 if bits & 0x100000 else 200, l]
+
+
+func _show_hands(h: Array) -> void:
+	if h == hand_now:
+		return
+	hand_now = h
+	_build_stock()
+	for it in items:
+		for t in it.tri_count():
+			if it.tri_group[t] >= 200 and it.tri_group[t] <= 207:
+				dirty[it] = true
+				break
+
+
+func _set_anim(a: Dictionary) -> void:
+	anim_override = a
+	if a.is_empty():
+		_show_hands([])
+		if ui.has("e_strip"):
+			ui.e_strip.queue_redraw()
+		return
+	motion_idx = -1
+	if ui.has("motion"):
+		ui.motion.select(0)
+	frame = 0
+	ui.frame.max_value = max(1, a["frames"].size() - 1)
+	_apply_frame()
+
+
+func _stock_emote_anim(id: int) -> Dictionary:
+	var d = _load_json("res://data/emotes/%d.json" % id)
+	return {"frames": d["frames"], "flags": d["flags"]} if d else {}
+
+
+func _emote_new(frames: Array, flags: Array, source: String) -> Dictionary:
+	var fl := []
+	for i in frames.size():
+		fl.append(int(flags[i]) if i < flags.size() else (int(flags[-1]) if flags.size() else EMOTE_DEFAULT_FLAGS))
+	return {"format": 1, "name": "New Emote", "category": 0, "new_category": "", "lore": 0, "loop": false,
+		"source": source, "frames": frames, "flags": fl}
+
+
+func _ui_emotes(v: VBoxContainer) -> void:
+	_note(v, "Stock emotes: pick one to preview it on the character. Hands follow its flags.")
+	var cats := []
+	for c in stock_emotes.get("categories", []):
+		cats.append(c["name"])
+	ui.e_cat = _option(cats, func(_i): _emote_fill_stock())
+	ui.e_stock = _option([], func(i): _emote_preview_stock(i))
+	_row(v, "Category", [ui.e_cat])
+	_row(v, "Emote", [ui.e_stock])
+	_row(v, "", [_btn("Start from this", func():
+		var id := _emote_stock_id()
+		if id < 0:
+			return
+		var a := _stock_emote_anim(id)
+		emote = _emote_new(a["frames"], a["flags"], "stock:%d" % id)
+		emote["name"] = "My " + stock_emotes["emotes"][id]["name"]
+		emote["category"] = int(stock_emotes["emotes"][id]["category"])
+		emote_path = ""
+		_emote_refresh()
+		_emote_preview_custom(), "A custom emote that starts as a copy of this one (to edit its hands, or export and change in Blender)")])
+	v.add_child(HSeparator.new())
+	_note(v, "Custom emote")
+	var bar := HBoxContainer.new()
+	bar.add_child(_btn("Open…", func(): _file_dialog("e_open", FileDialog.FILE_MODE_OPEN_FILE, ["*.lp2emote ; Custom emote"], _emote_open)))
+	bar.add_child(_btn("Save", func():
+		if emote_path == "":
+			_file_dialog("e_save", FileDialog.FILE_MODE_SAVE_FILE, ["*.lp2emote ; Custom emote"], _emote_save)
+		else:
+			_emote_save(emote_path)))
+	bar.add_child(_btn("Save as…", func(): _file_dialog("e_save", FileDialog.FILE_MODE_SAVE_FILE, ["*.lp2emote ; Custom emote"], _emote_save)))
+	v.add_child(bar)
+	_row(v, "", [_btn("Import animation…", func(): _file_dialog("e_import", FileDialog.FILE_MODE_OPEN_FILE,
+		["*.glb, *.gltf ; glTF animation"], _emote_import_gltf),
+		"The first animation of a glTF on the LP2 skeleton (bones named as in Export reference / Export animation), sampled at 30 fps (set Blender's frame rate to 30 before importing / animating, or keys are resampled). Replaces the motion; hand flags are kept where frames remain."),
+		_btn("Export animation…", func(): _file_dialog("e_export", FileDialog.FILE_MODE_SAVE_FILE, ["*.glb ; glTF binary"], _emote_export_gltf),
+		"The emote's motion as glTF on the LP2 skeleton with the reference parts, for editing in Blender; import it back after.")])
+	ui.e_name = LineEdit.new()
+	ui.e_name.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	ui.e_name.max_length = EMOTE_NAME_MAX
+	ui.e_name.text_changed.connect(func(t):
+		if not emote.is_empty():
+			emote["name"] = t)
+	_row(v, "Name", [ui.e_name])
+	var ccats := cats.duplicate()
+	ccats.append("New category…")
+	ui.e_ccat = _option(ccats, func(i):
+		if emote.is_empty():
+			return
+		emote["category"] = -1 if i >= cats.size() else i
+		ui.e_newcat.visible = emote["category"] < 0)
+	_row(v, "Category", [ui.e_ccat])
+	ui.e_newcat = LineEdit.new()
+	ui.e_newcat.placeholder_text = "New category name"
+	ui.e_newcat.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	ui.e_newcat.max_length = EMOTE_NAME_MAX
+	ui.e_newcat.text_changed.connect(func(t):
+		if not emote.is_empty():
+			emote["new_category"] = t)
+	ui.e_newcat.visible = false
+	_row(v, "", [ui.e_newcat])
+	ui.e_lore = _option(["Not lore (0)", "Lore-adjacent (1)", "Lore-accurate (2)"], func(i):
+		if not emote.is_empty():
+			emote["lore"] = i)
+	_row(v, "Lore", [ui.e_lore])
+	ui.e_loop = _check("Loops until cancelled", false, func(on):
+		if not emote.is_empty():
+			emote["loop"] = on)
+	_row(v, "", [ui.e_loop])
+	_row(v, "", [_btn("Preview", _emote_preview_custom)])
+	v.add_child(HSeparator.new())
+	_note(v, "Hands and weapon per frame (the strip: top -X hand, middle +X hand, bottom weapon hidden; the line is the current frame). Set a range, then Apply.")
+	ui.e_strip = Control.new()
+	ui.e_strip.custom_minimum_size = Vector2(300, 46)
+	ui.e_strip.draw.connect(_emote_draw_strip)
+	ui.e_strip.gui_input.connect(func(ev):
+		if ev is InputEventMouseButton and ev.pressed or ev is InputEventMouseMotion and ev.button_mask & MOUSE_BUTTON_MASK_LEFT:
+			var n := _anim_frames().size()
+			if n > 0:
+				frame = clampf(ev.position.x / ui.e_strip.size.x * n, 0, n - 1)
+				ui.frame.value = frame
+				_apply_frame())
+	v.add_child(ui.e_strip)
+	ui.e_from = _spin(0, 9999, 1, 0, func(_v): pass)
+	ui.e_to = _spin(0, 9999, 1, 0, func(_v): pass)
+	_row(v, "Frames", [ui.e_from, ui.e_to, _btn("From here", func(): ui.e_from.value = int(frame)), _btn("To here", func(): ui.e_to.value = int(frame))])
+	var rn := []
+	for e in EMOTE_RIGHT:
+		rn.append(e[0])
+	var ln := []
+	for e in EMOTE_LEFT:
+		ln.append(e[0])
+	ui.e_rh = _option(rn, func(_i): pass)
+	ui.e_lh = _option(ln, func(_i): pass)
+	ui.e_wp = _check("Weapon hidden", false, func(_on): pass)
+	_row(v, "-X hand", [ui.e_rh])
+	_row(v, "+X hand", [ui.e_lh])
+	_row(v, "", [ui.e_wp])
+	_row(v, "", [_btn("Apply to frames", _emote_apply_hands), _btn("Pick from frame", _emote_pick_hands, "Set the choices above from the current frame")])
+	ui.e_info = _note(v, "")
+	_emote_fill_stock()
+	_emote_refresh()
+
+
+func _emote_stock_id() -> int:
+	if stock_emotes.is_empty() or ui.e_stock.selected < 0:
+		return -1
+	var c: Dictionary = stock_emotes["categories"][ui.e_cat.selected]
+	return int(c["first"]) + ui.e_stock.selected
+
+
+func _emote_fill_stock() -> void:
+	ui.e_stock.clear()
+	if stock_emotes.is_empty():
+		ui.e_stock.add_item("(run tools/bake.py --emotes)")
+		return
+	var c: Dictionary = stock_emotes["categories"][max(0, ui.e_cat.selected)]
+	for i in int(c["count"]):
+		var e: Dictionary = stock_emotes["emotes"][int(c["first"]) + i]
+		ui.e_stock.add_item("%s%s (%d f)" % [e["name"], " (loops)" if e["loop"] else "", e["frames"]])
+	ui.e_stock.select(0)
+
+
+func _emote_preview_stock(_i: int) -> void:
+	var id := _emote_stock_id()
+	if id < 0:
+		return
+	_rest_pose()
+	_set_anim(_stock_emote_anim(id))
+	playing = true
+	ui.play.text = "Pause"
+	var e: Dictionary = stock_emotes["emotes"][id]
+	_status("Stock emote %d: %s (motion 0x%x, %d frames)" % [id, e["name"], int(e["motion"]), int(e["frames"])])
+
+
+func _emote_preview_custom() -> void:
+	if emote.is_empty():
+		_status("No custom emote: start one from a stock emote or open one.")
+		return
+	_rest_pose()
+	_set_anim({"frames": emote["frames"], "flags": emote["flags"], "custom": true})
+	playing = true
+	ui.play.text = "Pause"
+
+
+func _emote_refresh() -> void:
+	var on := not emote.is_empty()
+	for k in ["e_name", "e_ccat", "e_lore", "e_loop", "e_newcat"]:
+		if ui[k] is LineEdit:
+			ui[k].editable = on
+		elif ui[k] is BaseButton:
+			ui[k].disabled = not on
+	if not on:
+		ui.e_info.text = "No custom emote yet."
+		return
+	updating = true
+	ui.e_name.text = emote["name"]
+	var ncat: int = stock_emotes.get("categories", []).size()
+	ui.e_ccat.select(ncat if int(emote["category"]) < 0 else int(emote["category"]))
+	ui.e_newcat.visible = int(emote["category"]) < 0
+	ui.e_newcat.text = emote.get("new_category", "")
+	ui.e_lore.select(int(emote["lore"]))
+	ui.e_loop.button_pressed = bool(emote["loop"])
+	ui.e_to.value = emote["frames"].size() - 1
+	updating = false
+	ui.e_info.text = "%d frames (%.1f s) from %s%s" % [emote["frames"].size(), emote["frames"].size() / 30.0, emote.get("source", "?"),
+		(", saved as " + emote_path.get_file()) if emote_path != "" else ""]
+
+
+func _emote_flags_target() -> Array:
+	# the flags the strip edits: the custom emote when it's playing, else nothing
+	return emote["flags"] if anim_override.get("custom", false) and not emote.is_empty() else []
+
+
+func _emote_apply_hands() -> void:
+	var fl := _emote_flags_target()
+	if fl.is_empty():
+		_status("Preview the custom emote first: the hand settings apply to it.")
+		return
+	var a := clampi(int(ui.e_from.value), 0, fl.size() - 1)
+	var b := clampi(int(ui.e_to.value), 0, fl.size() - 1)
+	if b < a:
+		var t := a
+		a = b
+		b = t
+	var bits: int = EMOTE_RIGHT[ui.e_rh.selected][1] | EMOTE_LEFT[ui.e_lh.selected][1] | (EMOTE_WEAPON_OFF if ui.e_wp.button_pressed else 0)
+	for i in range(a, b + 1):
+		fl[i] = (int(fl[i]) & ~(EMOTE_HAND_BITS | EMOTE_WEAPON_OFF)) | bits
+	hand_now = [-1, -1]  # redraw
+	_apply_frame()
+	ui.e_strip.queue_redraw()
+	_status("Frames %d-%d: -X hand %s, +X hand %s%s" % [a, b, EMOTE_RIGHT[ui.e_rh.selected][0], EMOTE_LEFT[ui.e_lh.selected][0],
+		", weapon hidden" if ui.e_wp.button_pressed else ""])
+
+
+func _emote_pick_hands() -> void:
+	if not anim_override.has("flags"):
+		return
+	var bits := int(anim_override["flags"][clampi(int(frame), 0, anim_override["flags"].size() - 1)])
+	ui.e_rh.select(1 if bits & 0x100000 else 0)
+	var li := 0
+	for k in EMOTE_LEFT.size():
+		if EMOTE_LEFT[k][1] and bits & EMOTE_LEFT[k][1]:
+			li = k
+			break
+	ui.e_lh.select(li)
+	ui.e_wp.button_pressed = bits & EMOTE_WEAPON_OFF != 0
+
+
+func _emote_draw_strip() -> void:
+	var c: Control = ui.e_strip
+	var w := c.size.x
+	c.draw_rect(Rect2(Vector2.ZERO, c.size), Color(0.12, 0.12, 0.14))
+	if not anim_override.has("flags"):
+		return
+	var fl: Array = anim_override["flags"]
+	var n := fl.size()
+	if n == 0:
+		return
+	var rc := [Color(0.35, 0.35, 0.4), Color(0.4, 0.75, 0.45)]
+	var lc := [Color(0.35, 0.35, 0.4), Color(0.4, 0.75, 0.45), Color(0.85, 0.4, 0.35), Color(0.6, 0.45, 0.9), Color(0.95, 0.75, 0.3), Color(0.35, 0.65, 0.95)]
+	for i in n:
+		var b := int(fl[i])
+		var x0 := w * i / n
+		var x1 := w * (i + 1) / n
+		var li := 0
+		for k in EMOTE_LEFT.size():
+			if EMOTE_LEFT[k][1] and b & EMOTE_LEFT[k][1]:
+				li = k
+				break
+		c.draw_rect(Rect2(x0, 2, x1 - x0, 12), rc[1 if b & 0x100000 else 0])
+		c.draw_rect(Rect2(x0, 16, x1 - x0, 12), lc[li])
+		if b & EMOTE_WEAPON_OFF:
+			c.draw_rect(Rect2(x0, 30, x1 - x0, 12), Color(0.8, 0.8, 0.8))
+	var fx := w * clampf(frame, 0, n - 1) / n
+	c.draw_line(Vector2(fx, 0), Vector2(fx, c.size.y), Color.WHITE, 2)
+
+
+func _emote_save(path: String) -> bool:
+	if emote.is_empty():
+		return false
+	if not path.ends_with(".lp2emote"):
+		path += ".lp2emote"
+	var f := FileAccess.open(path, FileAccess.WRITE)
+	if f == null:
+		_status("Couldn't write " + path)
+		return false
+	f.store_string(JSON.stringify(emote))
+	f.close()
+	emote_path = path
+	_emote_refresh()
+	_status("Emote saved to " + path)
+	return true
+
+
+func _emote_open(path: String) -> bool:
+	var d = _load_json(path)
+	if not (d is Dictionary) or not d.has("frames") or not d.has("flags"):
+		_status("Not a custom emote: " + path)
+		return false
+	emote = d
+	emote_path = path
+	_emote_refresh()
+	_emote_preview_custom()
+	_status("Emote opened: " + path)
+	return true
+
+
+# glTF: the reference scene (skeleton, mirrored into right-handed metres like Export reference) with one animation.
+# Rotations: x -> -x mirror gives (x, -y, -z, w); positions mirror x and scale to metres. Only joint 0 (root) moves.
+
+func _mirror_q(q: Quaternion) -> Quaternion:
+	return Quaternion(q.x, -q.y, -q.z, q.w)
+
+
+func _emote_export_gltf(path: String) -> bool:
+	if emote.is_empty():
+		_status("No custom emote to export.")
+		return false
+	if not path.ends_with(".glb"):
+		path += ".glb"
+	var tmp := OS.get_user_data_dir().path_join("emote_ref_tmp.glb")
+	if not _export_reference(tmp):
+		return false
+	var doc := GLTFDocument.new()
+	var st := GLTFState.new()
+	if doc.append_from_file(tmp, st) != OK:
+		_status("Couldn't read the reference back")
+		return false
+	var root: Node = doc.generate_scene(st)
+	var sk: Skeleton3D = root.find_children("*", "Skeleton3D", true, false)[0]
+	var anim := Animation.new()
+	var frames: Array = emote["frames"]
+	anim.length = max(1, frames.size() - 1) / 30.0
+	var path_to_sk := String(root.get_path_to(sk))
+	for d in skel_data:
+		var j := int(d["joint"])
+		var bi := sk.find_bone(d["name"])
+		if bi < 0:
+			continue
+		var rt := anim.add_track(Animation.TYPE_ROTATION_3D)
+		anim.track_set_path(rt, NodePath("%s:%s" % [path_to_sk, d["name"]]))
+		var pt := -1
+		if j == 0:
+			pt = anim.add_track(Animation.TYPE_POSITION_3D)
+			anim.track_set_path(pt, NodePath("%s:%s" % [path_to_sk, d["name"]]))
+		for fi in frames.size():
+			var e: Dictionary = frames[fi].get(str(j), {})
+			var q := sk.get_bone_rest(bi).basis.get_rotation_quaternion()
+			if e.has("r"):
+				var r: Array = e["r"]
+				q = _mirror_q(Quaternion(r[0], r[1], r[2], r[3]).normalized())
+			anim.rotation_track_insert_key(rt, fi / 30.0, q)
+			if pt >= 0:
+				var p := sk.get_bone_rest(bi).origin
+				if e.has("p"):
+					p = Vector3(-e["p"][0], e["p"][1], e["p"][2]) * 0.01
+				anim.position_track_insert_key(pt, fi / 30.0, p)
+	var ap := AnimationPlayer.new()
+	ap.name = "AnimationPlayer"
+	root.add_child(ap)
+	ap.owner = root
+	var lib := AnimationLibrary.new()
+	var aname: String = emote["name"].validate_node_name().replace(" ", "_")
+	lib.add_animation(aname if aname != "" else "emote", anim)
+	ap.add_animation_library("", lib)
+	var doc2 := GLTFDocument.new()
+	var st2 := GLTFState.new()
+	var err := doc2.append_from_scene(root, st2)
+	if err == OK:
+		err = doc2.write_to_filesystem(st2, path)
+	root.free()
+	_status(("Animation (%d frames) exported to %s" % [frames.size(), path]) if err == OK else "Couldn't write %s (error %d)" % [path, err])
+	return err == OK
+
+
+func _emote_import_gltf(path: String) -> bool:
+	var doc := GLTFDocument.new()
+	var st := GLTFState.new()
+	if doc.append_from_file(path, st) != OK:
+		_status("Couldn't read " + path)
+		return false
+	var root: Node = doc.generate_scene(st)
+	var sks := root.find_children("*", "Skeleton3D", true, false)
+	var aps := root.find_children("*", "AnimationPlayer", true, false)
+	if sks.is_empty() or aps.is_empty() or (aps[0] as AnimationPlayer).get_animation_list().is_empty():
+		root.free()
+		_status("%s has no skeleton with an animation." % path.get_file())
+		return false
+	var sk: Skeleton3D = sks[0]
+	var ap: AnimationPlayer = aps[0]
+	var aname: String = ap.get_animation_list()[0]
+	var anim := ap.get_animation(aname)
+	var map := {}  # skeleton bone -> joint
+	for d in skel_data:
+		var bi := sk.find_bone(d["name"])
+		if bi >= 0:
+			map[bi] = int(d["joint"])
+	if map.size() < 20:
+		root.free()
+		_status("%s: only %d of the LP2 bones found by name (export the reference or an animation for the skeleton)." % [path.get_file(), map.size()])
+		return false
+	add_child(root)
+	root.visible = false
+	var n := int(round(anim.length * 30.0)) + 1
+	var frames := []
+	for fi in n:
+		ap.play(aname)
+		ap.seek(fi / 30.0, true)
+		ap.pause()
+		var fr := {}
+		for bi in map:
+			var j: int = map[bi]
+			var q := _mirror_q(sk.get_bone_pose_rotation(bi).normalized())
+			var e := {"r": [snappedf(q.x, 0.00001), snappedf(q.y, 0.00001), snappedf(q.z, 0.00001), snappedf(q.w, 0.00001)]}
+			if j == 0:
+				var p := sk.get_bone_pose_position(bi) * 100.0
+				e["p"] = [snappedf(-p.x, 0.001), snappedf(p.y, 0.001), snappedf(p.z, 0.001)]
+			fr[str(j)] = e
+		frames.append(fr)
+	remove_child(root)
+	root.free()
+	var flags: Array = emote["flags"] if not emote.is_empty() else []
+	if emote.is_empty():
+		emote = _emote_new(frames, [], "gltf:" + path.get_file())
+		emote["name"] = path.get_file().get_basename().left(EMOTE_NAME_MAX)
+	else:
+		var keep := emote.duplicate()
+		emote = _emote_new(frames, flags, "gltf:" + path.get_file())
+		for k in ["name", "category", "new_category", "lore", "loop"]:
+			emote[k] = keep[k]
+	_emote_refresh()
+	_emote_preview_custom()
+	_status("Imported %s: %d frames, %d bones" % [aname, n, map.size()])
+	return true
+
+
+func _emote_roundtrip(id: int, out: String, export := true) -> void:
+	# headless check: stock emote -> glTF -> back (export false: only import out, e.g. after Blender), then the largest
+	# rotation / root difference
+	var a := _stock_emote_anim(id)
+	emote = _emote_new(a["frames"], a["flags"], "stock:%d" % id)
+	var ok := _emote_export_gltf(out) if export else true
+	var before: Array = emote["frames"]
+	ok = ok and _emote_import_gltf(out)
+	var worst := 0.0
+	var worst_p := 0.0
+	if ok:
+		var after: Array = emote["frames"]
+		print("frames %d -> %d" % [before.size(), after.size()])
+		for fi in min(before.size(), after.size()):
+			for k in before[fi]:
+				if not k.is_valid_int() or not after[fi].has(k):
+					continue
+				var e0: Dictionary = before[fi][k]
+				var e1: Dictionary = after[fi][k]
+				if e0.has("r"):
+					var q0 := Quaternion(e0.r[0], e0.r[1], e0.r[2], e0.r[3]).normalized()
+					var q1 := Quaternion(e1.r[0], e1.r[1], e1.r[2], e1.r[3]).normalized()
+					worst = max(worst, rad_to_deg(q0.angle_to(q1)))
+				if k == "0" and e0.has("p"):
+					worst_p = max(worst_p, _v3(e0.p).distance_to(_v3(e1.p)))
+	print("roundtrip %s: worst rotation %.4f deg, root %.4f cm" % ["ok" if ok else "FAILED", worst, worst_p])
+	get_tree().quit(0 if ok and worst < 0.1 and worst_p < 0.05 else 1)
+
+
+func _emote_shot(id: int, png: String, at: int) -> void:
+	# headless screenshot: the Emotes tab previewing stock emote id at frame at
+	var tabs: TabContainer = find_children("*", "TabContainer", true, false)[0]
+	tabs.current_tab = 5
+	for c in stock_emotes["categories"]:
+		if id >= int(c["first"]) and id < int(c["first"]) + int(c["count"]):
+			ui.e_cat.select(int(c["id"]))
+			_emote_fill_stock()
+			ui.e_stock.select(id - int(c["first"]))
+	_emote_preview_stock(0)
+	playing = false
+	frame = at
+	_apply_frame()
+	for i in 20:
+		await get_tree().process_frame
+	get_viewport().get_texture().get_image().save_png(png)
+	get_tree().quit()
+
+
+func _emote_test(out: String) -> void:
+	# headless check of the Emotes tab: stock preview hands, start from it, apply hands to a range, save / open
+	var tabs: TabContainer = find_children("*", "TabContainer", true, false)[0]
+	tabs.current_tab = 5
+	ui.e_cat.select(2)  # Joy
+	_emote_fill_stock()
+	ui.e_stock.select(48 - int(stock_emotes["categories"][2]["first"]))  # Bunny Ears
+	_emote_preview_stock(0)
+	playing = false
+	var seen := {}
+	for f in _anim_frames().size():
+		frame = f
+		_apply_frame()
+		seen[str(hand_now)] = true
+	print("stock 48 hands seen: ", seen.keys())
+	var id := _emote_stock_id()
+	var a := _stock_emote_anim(id)
+	emote = _emote_new(a["frames"], a["flags"], "stock:%d" % id)
+	_emote_refresh()
+	_emote_preview_custom()
+	ui.e_from.value = 0
+	ui.e_to.value = 3
+	ui.e_rh.select(1)
+	ui.e_lh.select(2)
+	ui.e_wp.button_pressed = true
+	_emote_apply_hands()
+	frame = 2
+	_apply_frame()
+	print("custom frame 2 hands ", hand_now, " flags 0x%x" % int(emote["flags"][2]), " frame 10 flags 0x%x" % int(emote["flags"][10]))
+	emote["category"] = -1
+	emote["new_category"] = "Test Moves"
+	emote["lore"] = 1
+	var ok := _emote_save(out)
+	emote = {}
+	ok = ok and _emote_open(out)
+	print("reopened: ", emote["name"], " / ", emote["new_category"], " lore ", emote["lore"], " frames ", emote["frames"].size(), " flag 2 0x%x" % int(emote["flags"][2]))
+	get_tree().quit(0 if ok else 1)

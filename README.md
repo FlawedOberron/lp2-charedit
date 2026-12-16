@@ -21,10 +21,15 @@ exported parts in game needs the [xlive-steamworks-lp2](https://github.com/Flawe
 
 1. **Mesh**: Import a Blender file (see below), glTF / GLB / FBX (metres) or OBJ (OBJs under 5 units tall are taken as metres). Move / rotate /
    scale, *Fit stock height*, *Stand on floor*, *Mirror X*, *Apply transform*. Stock parts show for reference
-   (per-part toggles, opacity, which stock hand pose).
+   (per-part toggles, opacity, which stock hand pose; *Reference* in the view bar hides them all). *Export reference…*
+   saves the stock parts, each hand pose and the full skeleton as glTF to model against. Top bar: *Recent* projects.
 2. **Parts**: Select faces with the brush or *Joined* (click = connected island; Ctrl removes). Assign to
    Body / Head / Back / Legs, or *Guess parts from stock* (nearest stock vertex). Mesh groups, hand poses
    (200-207: replace hands), template material per face. *Split to new mesh*, delete, nudge / inflate / flip.
+   *Parts* in the view bar hides finished parts: hidden faces can't be selected, painted or changed.
+   **Hands**: *Export hands…* saves the stock hand poses as `LHand_Grip`, `RHand_Grip`, `LHand_Open`, `RHand_Open`,
+   `RHand_Fist`, `RHand_Peace`, `RHand_Point`, `RHand_Thumb` (wrist at 0,0,0). Model yours on them, keep the names
+   and wrist origin, and *Import hands…*: each goes onto its wrist as that pose, weighted like the stock hand.
 3. **Weights**: *Copy from stock* (nearest stock vertex of the same part: best near the body), *Auto from bones*
    (bone distance, includes custom bones under the part's joints), smooth, clear, fill. Paint: pick a bone (list or
    Ctrl+click a joint), LMB add / Ctrl+LMB remove, modes add / subtract / blend.
@@ -44,7 +49,10 @@ Bottom bar: preview motions (play / scrub / speed). Editing tools return to the 
 
 ## Notes
 
-- Space: LP2 bind space, cm, Y-up, +Z forward, pelvis at the origin (feet at about y = -113).
+- Space: LP2 bind space, cm, Y-up, +Z forward, pelvis at the origin (feet at about y = -113). LP2 is left-handed
+  (a character's left is -X), modelling software right-handed (left is +X): every mesh import (Blender, glTF, FBX,
+  OBJ) is mirrored in X and every glTF export mirrored back, so models look the same in both and in game. The one
+  exception is an OBJ with an `.lp2rig.json` beside it (LP1 rips, already in game space).
 - Seam vertices shared between two parts can carry the other part's joints: export moves those weights up the
   skeleton to the nearest joint the part has, and says so.
 - Faces with no part are not exported; parts with no faces keep the stock part.
@@ -54,7 +62,7 @@ Bottom bar: preview motions (play / scrub / speed). Editing tools return to the 
   and shape keys applied. Bones map to LP2 joints by LP2's names, then Mixamo / Rigify / Unreal / CC / Bip01 / VRM names, then the
   rig's shape for any core joint left (reported, worth checking). Fingers, toes, twists and spine extras merge into their joint, and
   face bones into the head. Other weighted bones become custom bones under their nearest kept ancestor; unweighted ones go. The rig
-  is turned to face +Z and mirrored to LP2's left at -X. "Fit rig to LP2 pose" then moves the mesh with its bones so joints land on
+  is turned to face +Z and mirrored to LP2's left at -X (unless its left bones already sit at -X). "Fit rig to LP2 pose" then moves the mesh with its bones so joints land on
   the stock skeleton (height, limb lengths, A-pose to T-pose). A dialog reports what went where.
 - Blender check: `./run.sh --test-blend FILE.blend OUTDIR [PNG [view mode [motion]]]`. Rigs for it: `tools/test_blend_import.py`.
 - Checks: `./run.sh --test MESH OUTDIR` (headless-capable: import, fit, guess parts, weights, chain, save/open,

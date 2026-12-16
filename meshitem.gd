@@ -18,6 +18,7 @@ var tri_mat := PackedInt32Array()  # template material, -1 = the part's default
 var sel := PackedByteArray()
 var weights: Array = []  # per vertex {joint (int) or custom bone name (String): weight}
 var weld := PackedInt32Array()  # vertices at one position share an id
+var obj_v := PackedInt32Array()  # OBJ import: each vertex's position index in the file (rig files); not saved
 var visible := true
 var node: MeshInstance3D
 var _wp := PackedVector3Array()
@@ -126,10 +127,20 @@ func neighbours() -> Dictionary:
 	return out
 
 
-func select_island(seed_tri: int, value: int) -> void:
-	# every triangle joined to seed_tri through shared positions
+func set_tri_selected(t: int, value: int) -> bool:
+	# one triangle; true when it changed
+	if sel[t] == value:
+		return false
+	sel[t] = value
+	return true
+
+
+func select_island(seed_tri: int, value: int, hidden: Array = []) -> void:
+	# every triangle joined to seed_tri through shared positions (not crossing parts flagged in hidden)
 	var by_weld := {}
 	for t in tri_count():
+		if hidden.size() and hidden[tri_part[t]]:
+			continue
 		for k in 3:
 			var w := weld[tris[t * 3 + k]]
 			if not by_weld.has(w):
@@ -147,13 +158,15 @@ func select_island(seed_tri: int, value: int) -> void:
 					stack.append(o)
 
 
-func grow_selection() -> void:
+func grow_selection(hidden: Array = []) -> void:
 	var ws := {}
 	for t in tri_count():
 		if sel[t]:
 			for k in 3:
 				ws[weld[tris[t * 3 + k]]] = true
 	for t in tri_count():
+		if hidden.size() and hidden[tri_part[t]]:
+			continue
 		for k in 3:
 			if ws.has(weld[tris[t * 3 + k]]):
 				sel[t] = 1

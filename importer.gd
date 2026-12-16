@@ -1,12 +1,15 @@
 extends RefCounted
 # Mesh files -> MeshItems (LP2 space: cm, Y-up, counter-clockwise triangles, top-left UV origin).
 # glTF / GLB / FBX go through Godot's own loaders (metres -> cm), OBJ is read here (units as written; files from
-# Blender are in metres, so OBJs under 5 units tall are scaled by 100 too).
+# Blender are in metres, so OBJs under 5 units tall are scaled by 100 too). An OBJ comes in as one mesh, whatever
+# its objects and groups (select islands / Split to new mesh to take pieces apart).
 
 const MeshItem := preload("res://meshitem.gd")
 
 
-static func load_file(path: String) -> Array:
+static func load_file(path: String, mirror := true) -> Array:
+	# mirror: modelling software is right-handed (a character's left is +X there), LP2 left-handed (left is -X), so
+	# meshes are mirrored in X on the way in. Off for files already in game space (LP1 rips with an .lp2rig.json).
 	var ext := path.get_extension().to_lower()
 	var items: Array
 	if ext == "obj":
@@ -17,8 +20,22 @@ static func load_file(path: String) -> Array:
 		return []
 	for it in items:
 		it.source = path
+		if mirror:
+			mirror_x(it)
 		it.init_tri_data()
 	return items
+
+
+static func mirror_x(it) -> void:
+	# x -> -x, with the winding turned so faces stay outward
+	for i in it.pos.size():
+		it.pos[i].x = -it.pos[i].x
+	for i in it.nrm.size():
+		it.nrm[i].x = -it.nrm[i].x
+	for i in range(0, it.tris.size(), 3):
+		var b: int = it.tris[i + 1]
+		it.tris[i + 1] = it.tris[i + 2]
+		it.tris[i + 2] = b
 
 
 static func _load_scene(path: String, ext: String) -> Array:
@@ -107,12 +124,8 @@ static func _load_obj(path: String) -> Array:
 		elif line.begins_with("vn "):
 			var p := line.split(" ", false)
 			vns.append(Vector3(float(p[1]), float(p[2]), float(p[3])))
-		elif line.begins_with("o ") or line.begins_with("g "):
-			if it.tris.size():
-				items.append(it)
-				it = MeshItem.new()
-				keys = {}
-			it.name = line.substr(2).strip_edges()
+		elif line.begins_with("o ") and it.tris.is_empty():
+			it.name = line.substr(2).strip_edges()   # objects and groups stay in one mesh: it moves and scales as one
 		elif line.begins_with("f "):
 			var p := line.split(" ", false)
 			var poly := []
@@ -123,6 +136,7 @@ static func _load_obj(path: String) -> Array:
 					var vi := _obj_index(c[0], vs.size())
 					keys[key] = it.pos.size()
 					it.pos.append(vs[vi])
+					it.obj_v.append(vi)
 					var ti := _obj_index(c[1], vts.size()) if c.size() > 1 and c[1] != "" else -1
 					it.uv.append(vts[ti] if ti >= 0 else Vector2())
 					var ni := _obj_index(c[2], vns.size()) if c.size() > 2 and c[2] != "" else -1

@@ -1,0 +1,16 @@
+schema_version = "1.0.0"
+
+id = "lp2_character"
+version = "0.1.0"
+name = "LP2 Character Parts"
+tagline = "Build Lost Planet 2 custom character part sets in Blender"
+maintainer = "FlawedOberron"
+type = "add-on"
+website = "https://github.com/FlawedOberron/lp2-charedit"
+
+blender_version_min = "4.2.0"
+
+license = ["SPDX:MIT"]
+
+[permissions]
+files = "Reads the game's CustomParts archives, writes custom part sets"

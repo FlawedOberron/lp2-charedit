@@ -7,31 +7,55 @@ The app writes PROJECT.json (see README.md); this does what lp2_blender_export.p
 Blender: one model per part slot built on the 2900 template, custom bones (ids from 127 down), bone chains,
 textures and material settings. Prints a report; exit code 1 on an error.
 """
-import json, math, os, struct, sys
+import json, math, os, struct, sys, time
 
+HERE = os.path.dirname(os.path.abspath(__file__))
 TOOLS = os.path.expanduser("~/Projects/lp2-tools")
-sys.path.insert(0, TOOLS)
+if not os.path.exists(os.path.join(HERE, "lp2model.py")):  # the Blender add-on ships the lp2-tools modules next to this file
+    sys.path.insert(0, TOOLS)
 import lp2model as L  # noqa: E402
 import lp2tex  # noqa: E402
 import rchain  # noqa: E402
 import lp2bones as B  # noqa: E402
 import mod2obj  # noqa: E402
 
-RAW = os.path.expanduser("~/Projects/lp2-assets/raw/CustomParts")
+RAW = os.path.expanduser("~/Projects/lp2-assets/raw/CustomParts")   # extracted CustomParts/<prefix><series>.arc
+DATA = os.path.join(HERE, "..", "data")                              # tools/bake.py output (skeleton.json)
 PREFIX = {"body": "bd", "head": "hd", "back": "bk", "legs": "lg"}
 FACTIONS = {"RND": 0, "FJ": 1, "SPE": 2, "NEV": 3, "FF": 4, "ALL": None}
 NAME_MAX_BYTES = 43
 CORE_JOINT_MAX = 19
 JOINT_MAX = 127
 HAND_GROUPS = range(200, 208)
-# the full stock skeleton (tools/bake.py): joint -> parent joint
-PARENTS = {d["joint"]: d["parent"] for d in json.load(open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "data", "skeleton.json")))
-           if d["parent"] is not None}
+# the full stock skeleton (tools/bake.py): joint -> parent joint, read on first use (configure() can move DATA first)
+PARENTS = {}
+# load_rgba(path, pow2) -> (orig_w, orig_h, uint8 array h x w x 4) scaled to pow2(w, h); None = Pillow (the Blender add-on sets its own)
+IMAGE_LOADER = None
+
+
+def configure(raw=None, data=None, image_loader=None):
+    """for callers other than the app (the Blender add-on): where the templates and skeleton.json are, how to read images"""
+    global RAW, DATA, IMAGE_LOADER
+    if raw:
+        RAW = raw
+    if data:
+        DATA = data
+    if image_loader:
+        IMAGE_LOADER = image_loader
+    PARENTS.clear()
+
+
+def parents():
+    if not PARENTS:
+        PARENTS.update({d["joint"]: d["parent"] for d in json.load(open(os.path.join(DATA, "skeleton.json")))
+                        if d["parent"] is not None})
+    return PARENTS
 TEX_ROLES = ["BM_A", "BM_B", "BM_C", "BM_D", "NM", "MM"]
 
 
-def template(prefix):
-    return f"{RAW}/{prefix}2900/model/hm/hm29/{prefix}2900/{prefix}2900.rModel"
+def template(prefix, series="2900"):
+    """the stock part a slot is built on: the project's template series (2900 Femmes Fatales by default)"""
+    return f"{RAW}/{prefix}{series}/model/hm/hm{series[:2]}/{prefix}{series}/{prefix}{series}.rModel"
 
 
 def norm(v):
@@ -117,8 +141,10 @@ def split_pieces(verts, tris, limit=L.MAX_RUN_VERTS):
     return pieces
 
 
-def stock_hands(tpl_bytes, skip_groups):
-    """the template's own hand pose meshes (groups 200-207, top detail level) as build_model meshes."""
+def stock_hands(tpl_bytes, skip_groups, cell=None):
+    """the template's own hand pose meshes (groups 200-207, top detail level) as build_model meshes. cell: the part's
+    textures hold the template's hand texture in one atlas cell [col, row from the bottom, cols, rows] (lp1rip.py):
+    the hands' UVs go into it."""
     bones, _ = mod2obj.read_bones(tpl_bytes)
     M = mod2obj.read_model(tpl_bytes)
     out = []
@@ -133,6 +159,9 @@ def stock_hands(tpl_bytes, skip_groups):
         idx = {k: i for i, k in enumerate(keys)}
         pos = [tuple(vmap[k][:3]) for k in keys]
         uv = [tuple(uvs.get(k, (0.0, 0.0))) for k in keys]
+        if cell:
+            c, r, cols, rows = cell
+            uv = [((c + u) / cols, (r + v) / rows) for u, v in uv]
         tris = [tuple(idx[k] for k in t) for t in faces if all(k in idx for k in t)]
         nrm = smooth_normals(pos, tris)
         tan = tangents(pos, nrm, uv, tris)
@@ -194,8 +223,8 @@ def part_meshes(proj, slot, std, warnings):
                     for j, w in ws:
                         if isinstance(j, str) and root.get(j) not in std:
                             j = root.get(j, 9)
-                        while isinstance(j, int) and j not in std and j in PARENTS:
-                            j = PARENTS[j]
+                        while isinstance(j, int) and j not in std and j in parents():
+                            j = parents()[j]
                         if isinstance(j, str) or j in std:
                             acc[j] = acc.get(j, 0.0) + w
                     if not acc:
@@ -292,9 +321,22 @@ def material_settings(tpl, mats, pc):
     tpl["mat_block"] = bytes(block)
 
 
-def encode_textures(pc, slot, setdir, warnings):
+def pow2(w, h):
+    return 1 << max(2, (w - 1).bit_length()), 1 << max(2, (h - 1).bit_length())
+
+
+def pil_rgba(path, size):
     from PIL import Image
     import numpy as np
+    img = Image.open(path).convert("RGBA")
+    w, h = img.size
+    nw, nh = size(w, h)
+    if (nw, nh) != (w, h):
+        img = img.resize((nw, nh), Image.LANCZOS)
+    return w, h, np.asarray(img, dtype=np.uint8)
+
+
+def encode_textures(pc, slot, setdir, warnings):
     out = {}
     for role, path in sorted((pc.get("textures") or {}).items()):
         if not path:
@@ -305,14 +347,10 @@ def encode_textures(pc, slot, setdir, warnings):
         if not os.path.exists(path):
             warnings.append(f"{slot}: {role} {path} not found, skipped")
             continue
-        img = Image.open(path).convert("RGBA")
-        w, h = img.size
-        nw, nh = 1 << max(2, (w - 1).bit_length()), 1 << max(2, (h - 1).bit_length())
-        if (nw, nh) != (w, h):
-            warnings.append(f"{slot}: {os.path.basename(path)} is {w}x{h}, scaled to {nw}x{nh}")
-            img = img.resize((nw, nh), Image.LANCZOS)
-            w, h = nw, nh
-        rgba = np.asarray(img, dtype=np.uint8)
+        ow, oh, rgba = (IMAGE_LOADER or pil_rgba)(path, pow2)
+        h, w = rgba.shape[:2]
+        if (w, h) != (ow, oh):
+            warnings.append(f"{slot}: {os.path.basename(path)} is {ow}x{oh}, scaled to {w}x{h}")
         kind = "nm" if role == "NM" else "mm" if role == "MM" else "bm"
         name = f"{slot}_{role}.rTexture"
         with open(os.path.join(setdir, name), "wb") as f:
@@ -334,22 +372,25 @@ def export(proj, outdir):
     setdir = os.path.join(outdir, f"LPC_{sid}")
     os.makedirs(setdir, exist_ok=True)
     meta = dict(id=sid, name=name, faction=fac, faction_index=FACTIONS[fac], parts={})
+    if proj.get("uid"):   # the set's identity across exports (Recent Items in the game matches on it)
+        meta.update(uid=str(proj["uid"]), version=int(proj.get("version", 0)), packed=int(time.time()))
     if proj.get("description"):
         meta["description"] = proj["description"]
-    lines = [f"== {sid}: \"{name}\" ({fac})"]
+    series = str(proj.get("template") or "2900")
+    lines = [f"== {sid}: \"{name}\" ({fac}, template {series})"]
     for slot, prefix in PREFIX.items():
         pc = proj["parts"].get(slot, {})
         if not any(p == slot for m in proj["meshes"] for p in m["tri_part"]):
             lines.append(f"  {slot}: no faces, stock part kept")
             continue
         warnings = []
-        tpath = template(prefix)
+        tpath = template(prefix, series)
         tb = open(tpath, "rb").read()
         tpl = L.read_template(tb)
         std = {b["joint"] for b in tpl["bones"]}
         meshes, groups = part_meshes(proj, slot, std, warnings)
         if slot == "body" and pc.get("keep_stock_hands", True):
-            hands = stock_hands(tb, groups)
+            hands = stock_hands(tb, groups, pc.get("hand_cell"))
             if hands:
                 meshes += hands
                 warnings.append(f"stock hands kept for groups {sorted({m['group'] for m in hands})}")
